@@ -1,0 +1,118 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@font-face {
+  font-family: "Orbitron";
+  font-style: normal;
+  font-weight: 400;
+  src: url("@fontsource/orbitron/latin-400.css");
+}
+@font-face {
+  font-family: "Orbitron";
+  font-style: normal;
+  font-weight: 500;
+  src: url("@fontsource/orbitron/latin-500.css");
+}
+@font-face {
+  font-family: "Orbitron";
+  font-style: normal;
+  font-weight: 600;
+  src: url("@fontsource/orbitron/latin-600.css");
+}
+@font-face {
+  font-family: "Rajdhani";
+  font-style: normal;
+  font-weight: 500;
+  src: url("@fontsource/rajdhani/latin-500.css");
+}
+@font-face {
+  font-family: "Rajdhani";
+  font-style: normal;
+  font-weight: 600;
+  src: url("@fontsource/rajdhani/latin-600.css");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  src: url("@fontsource/inter/latin-400.css");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  src: url("@fontsource/inter/latin-600.css");
+}
+
+@theme {
+  --font-display: "Orbitron", "Rajdhani", sans-serif;
+  --font-hud: "Rajdhani", sans-serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+
+  --color-void: #0b0a0f;
+  --color-deep: #101015;
+  --color-panel: #1a1a2e;
+  --accent: #FDC753;
+  --accent-strong: #F5A623;
+  --accent-soft: #FFE08A;
+  --accent-glow: rgba(253, 199, 83, 0.35);
+  --accent-bg: rgba(253, 199, 83, 0.10);
+  --accent-warm: #F0605A;
+  --color-hud-text: #f0f0f0;
+  --color-hud-muted: #a0a0a0;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: var(--color-void);
+    color: var(--color-hud-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: rgb(253 199 83 / 0.28);
+    color: #ffffff;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgb(253 199 83 / 0.18);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgb(253 199 83 / 0.35);
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 1px solid rgb(253 199 83 / 0.8);
+    outline-offset: 2px;
+  }
+}

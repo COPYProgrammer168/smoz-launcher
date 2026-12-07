@@ -1,0 +1,47 @@
+{
+  "name": "smoz-launcher",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+"dependencies": {
+    "@fontsource/inter": "^5.3.1",
+    "@fontsource/orbitron": "^5.3.1",
+    "@fontsource/rajdhani": "^5.3.1",
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-store": "^2.5.1",
+    "discord-rpc": "^4.0.5",
+    "lucide-react": "^1.88.0",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-router-dom": "^7.18.7",
+    "recharts": "^3.11.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4",
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "tailwindcss": "^4",
+    "typescript": "~5.9",
+    "vite": "^7"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  },
+  "tauri": {
+    "plugins": {
+      "tray": {},
+      "singleInstance": {},
+      "hotkey": {},
+      "window": {}
+    }
+  }
+}

@@ -1,0 +1,71 @@
+mod commands;
+mod db;
+mod state;
+mod discord;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_updater::Builder::default().build())
+        .plugin(tauri_plugin_process::Builder::default().build())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let connection = db::open(data_dir.join("smoz.db")).map_err(std::io::Error::other)?;
+            commands::sessions::recover_stale(&connection);
+
+            app.manage(state::AppState {
+                db: Mutex::new(connection),
+                running: Mutex::new(HashMap::new()),
+            });
+            commands::launch::start_monitor(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::games::list_games,
+            commands::games::get_game,
+            commands::games::create_game,
+            commands::games::update_game,
+            commands::games::set_game_favorite,
+            commands::games::delete_game,
+            commands::collections::list_collections,
+            commands::collections::get_collection,
+            commands::collections::create_collection,
+            commands::collections::update_collection,
+            commands::collections::delete_collection,
+            commands::collections::add_game_to_collection,
+            commands::collections::remove_game_from_collection,
+            commands::collections::games_in_collection,
+            commands::collections::collections_for_game,
+            commands::sessions::list_sessions,
+            commands::sessions::get_session,
+            commands::sessions::start_session,
+            commands::sessions::end_session,
+            commands::sessions::update_session,
+            commands::sessions::delete_session,
+            commands::sessions::total_playtime,
+            commands::files::import_image,
+            commands::files::delete_image,
+            commands::files::scan_folder,
+            commands::launch::launch_game,
+            commands::launch::active_sessions,
+            commands::launch::end_active_session,
+            commands::stats::get_stats,
+            commands::artwork::search_artwork,
+            commands::artwork::artwork_for_game,
+            commands::artwork::download_artwork,
+            commands::updater::check_for_updates,
+            commands::updater::download_and_install_update,
+            commands::discord::discord_toggle_presence,
+            commands::discord::discord_status,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running SMOZ Launcher");
+}
