@@ -1,6 +1,6 @@
 [package]
 name = "smoz-launcher"
-version = "0.1.0"
+version = "0.1.1"
 description = "SMOZ Launcher"
 authors = ["SMOZ"]
 edition = "2021"
@@ -13,15 +13,23 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset", "updater"] }
+tauri = { version = "2", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
+base64 = "0.22"
 tauri-plugin-dialog = "2"
 tauri-plugin-store = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tauri-plugin-global-shortcut = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ToolHelp", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Job"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Com", "Win32_Storage_FileSystem"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+nvml-wrapper = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+

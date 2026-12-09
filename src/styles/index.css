@@ -1,66 +1,25 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
-@font-face {
-  font-family: "Orbitron";
-  font-style: normal;
-  font-weight: 400;
-  src: url("@fontsource/orbitron/latin-400.css");
-}
-@font-face {
-  font-family: "Orbitron";
-  font-style: normal;
-  font-weight: 500;
-  src: url("@fontsource/orbitron/latin-500.css");
-}
-@font-face {
-  font-family: "Orbitron";
-  font-style: normal;
-  font-weight: 600;
-  src: url("@fontsource/orbitron/latin-600.css");
-}
-@font-face {
-  font-family: "Rajdhani";
-  font-style: normal;
-  font-weight: 500;
-  src: url("@fontsource/rajdhani/latin-500.css");
-}
-@font-face {
-  font-family: "Rajdhani";
-  font-style: normal;
-  font-weight: 600;
-  src: url("@fontsource/rajdhani/latin-600.css");
-}
-@font-face {
-  font-family: "Inter";
-  font-style: normal;
-  font-weight: 400;
-  src: url("@fontsource/inter/latin-400.css");
-}
-@font-face {
-  font-family: "Inter";
-  font-style: normal;
-  font-weight: 600;
-  src: url("@fontsource/inter/latin-600.css");
-}
+@import "tailwindcss";
 
 @theme {
   --font-display: "Orbitron", "Rajdhani", sans-serif;
-  --font-hud: "Rajdhani", sans-serif;
+  --font-hud: "Rajdhani", "Inter", sans-serif;
   --font-sans: "Inter", system-ui, sans-serif;
 
-  --color-void: #0b0a0f;
-  --color-deep: #101015;
-  --color-panel: #1a1a2e;
-  --accent: #FDC753;
-  --accent-strong: #F5A623;
-  --accent-soft: #FFE08A;
-  --accent-glow: rgba(253, 199, 83, 0.35);
-  --accent-bg: rgba(253, 199, 83, 0.10);
-  --accent-warm: #F0605A;
-  --color-hud-text: #f0f0f0;
-  --color-hud-muted: #a0a0a0;
+  --color-void: #07080F;
+  --color-deep: #0B0D18;
+  --color-panel: #0F1220;
+  --color-hud-text: #F3EEE0;
+  --color-hud-muted: #9A9486;
+
+  --accent: #FFD479;
+  --accent-strong: #F2A93B;
+  --accent-soft: #FFD479;
+  --accent-warm: #E5384F;
+  --accent-glow: rgba(255, 212, 121, 0.35);
+  --accent-bg: rgba(255, 212, 121, 0.08);
+  --border-gold: rgba(255, 212, 121, 0.18);
+  --glass-fill: rgba(255, 255, 255, 0.04);
+  --panel-radius: 12px;
 }
 
 @layer base {
@@ -72,6 +31,7 @@
   body,
   #root {
     height: 100%;
+    overflow: hidden;
   }
 
   body {
@@ -80,18 +40,33 @@
     background: var(--color-void);
     color: var(--color-hud-text);
     font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
 
+  *,
+  ::before,
+  ::after {
+    border-color: var(--border-gold);
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
   ::selection {
-    background: rgb(253 199 83 / 0.28);
+    background: rgba(255, 212, 121, 0.28);
     color: #ffffff;
   }
 
   ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 8px;
+    height: 8px;
   }
 
   ::-webkit-scrollbar-track {
@@ -99,20 +74,16 @@
   }
 
   ::-webkit-scrollbar-thumb {
-    background: rgb(253 199 83 / 0.18);
+    background: rgba(255, 212, 121, 0.35);
     border-radius: 999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: rgb(253 199 83 / 0.35);
-  }
-
-  button {
-    cursor: pointer;
+    background: rgba(255, 212, 121, 0.6);
   }
 
   :focus-visible {
-    outline: 1px solid rgb(253 199 83 / 0.8);
+    outline: 2px solid rgba(255, 212, 121, 0.7);
     outline-offset: 2px;
   }
 }

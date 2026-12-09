@@ -151,7 +151,7 @@ export default function DebugPage() {
   return (
     <section className="mx-auto flex min-h-full max-w-4xl flex-col justify-center py-6">
       <header>
-        <p className="font-hud text-[10px] uppercase tracking-[0.4em] text-[color:var(--accent-soft)]">
+        <p className="font-hud text-[12px] uppercase tracking-[0.4em] text-[color:var(--accent-soft)]">
           Diagnostics
         </p>
         <h1 className="mt-2 font-display text-3xl tracking-[0.12em] text-white">
@@ -166,7 +166,7 @@ export default function DebugPage() {
         <GlassCard className="p-6">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <p className="font-hud text-[11px] uppercase tracking-[0.22em] text-white/80">
+              <p className="font-hud text-[12px] uppercase tracking-[0.22em] text-white/80">
                 Persistent database
               </p>
               <p className="mt-1 text-xs text-[color:var(--accent-soft)]">
@@ -197,11 +197,11 @@ export default function DebugPage() {
             {checks.map((check) => (
               <div
                 key={check.label}
-                className="flex items-center gap-3 border-b border-white/[0.05] py-1.5 last:border-0"
+                className="flex items-center gap-3 border-b border-[color:var(--border-gold)] py-1.5 last:border-0"
               >
                 <span
                   className={cn(
-                    "w-10 shrink-0 font-hud text-[10px] uppercase tracking-[0.16em]",
+                    "w-10 shrink-0 font-hud text-[12px] uppercase tracking-[0.16em]",
                     check.ok ? "text-[color:var(--accent-soft)]" : "text-red-400",
                   )}
                 >
@@ -210,7 +210,7 @@ export default function DebugPage() {
                 <span className="flex-1 font-hud text-[12px] uppercase tracking-[0.1em] text-white/80">
                   {check.label}
                 </span>
-                <span className="max-w-[45%] truncate font-mono text-[11px] text-hud-muted">
+                <span className="max-w-[45%] truncate font-mono text-[12px] text-hud-muted">
                   {check.detail}
                 </span>
               </div>
@@ -220,7 +220,7 @@ export default function DebugPage() {
           {checks.length > 0 && (
             <p
               className={cn(
-                "mt-5 font-hud text-[11px] uppercase tracking-[0.24em]",
+                "mt-5 font-hud text-[12px] uppercase tracking-[0.24em]",
                 failed ? "text-red-400" : "text-[color:var(--accent-soft)]",
               )}
             >

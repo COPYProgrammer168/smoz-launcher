@@ -1,12 +1,15 @@
-use rusqlite::{params, OptionalExtension, Row};
-use tauri::State;
+﻿use rusqlite::{params, OptionalExtension, Row};
+use tauri::{AppHandle, State};
+
+#[cfg(target_os = "windows")]
+use std::process::Command;
 
 use crate::db::models::{Game, GameInput};
 use crate::db;
 use crate::state::AppState;
 
 pub(crate) const COLUMNS: &str =
-    "id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played";
+    "id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder";
 
 pub(crate) fn map_game(row: &Row<'_>) -> rusqlite::Result<Game> {
     Ok(Game {
@@ -20,7 +23,21 @@ pub(crate) fn map_game(row: &Row<'_>) -> rusqlite::Result<Game> {
         run_as_admin: row.get::<_, i64>("run_as_admin")? != 0,
         added_at: row.get("added_at")?,
         last_played: row.get("last_played")?,
+        watch_process: row.get("watch_process")?,
+        install_folder: row.get::<_, String>("install_folder").unwrap_or_default(),
     })
+}
+
+pub(crate) fn derive_install_folder(exe_path: &str) -> &str {
+    std::path::Path::new(exe_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+}
+
+pub(crate) fn normalize_watch(name: &str) -> String {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() || n == "\"\"" { String::new() } else { n }
 }
 
 #[tauri::command]
@@ -46,7 +63,7 @@ pub fn get_game(id: String, state: State<'_, AppState>) -> Result<Option<Game>, 
 }
 
 #[tauri::command]
-pub fn create_game(input: GameInput, state: State<'_, AppState>) -> Result<Game, String> {
+pub fn create_game(input: GameInput, app: AppHandle, state: State<'_, AppState>) -> Result<Game, String> {
     let name = input.name.trim().to_string();
     let exe_path = input.exe_path.trim().to_string();
     if name.is_empty() {
@@ -55,6 +72,9 @@ pub fn create_game(input: GameInput, state: State<'_, AppState>) -> Result<Game,
     if exe_path.is_empty() {
         return Err("Choose an executable file.".into());
     }
+
+    let watch_process = input.watch_process.as_deref().map(|s| normalize_watch(s)).filter(|s| !s.is_empty());
+    let install_folder = input.install_folder.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| derive_install_folder(&exe_path).to_string()).clone();
 
     let game = Game {
         id: db::new_id(),
@@ -67,12 +87,14 @@ pub fn create_game(input: GameInput, state: State<'_, AppState>) -> Result<Game,
         run_as_admin: input.run_as_admin.unwrap_or(false),
         added_at: db::now(),
         last_played: None,
+        watch_process,
+        install_folder,
     };
 
     let conn = db::lock_mutex(&state.db)?;
     conn.execute(
-        "INSERT INTO games (id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO games (id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             game.id,
             game.name,
@@ -84,9 +106,15 @@ pub fn create_game(input: GameInput, state: State<'_, AppState>) -> Result<Game,
             game.run_as_admin as i64,
             game.added_at,
             game.last_played,
+            game.watch_process,
+            game.install_folder,
         ],
     )
     .map_err(|e| format!("Could not save the game: {e}"))?;
+
+    let exe_path = game.exe_path.clone();
+    drop(conn);
+    crate::commands::gpu::apply_default_if_unset(&app, &exe_path);
 
     Ok(game)
 }
@@ -95,6 +123,7 @@ pub fn create_game(input: GameInput, state: State<'_, AppState>) -> Result<Game,
 pub fn update_game(
     id: String,
     input: GameInput,
+    _app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Game, String> {
     let name = input.name.trim().to_string();
@@ -117,6 +146,9 @@ pub fn update_game(
         .map_err(|e| e.to_string())?;
     let existing = existing.ok_or_else(|| "That game no longer exists.".to_string())?;
 
+    let watch_process = input.watch_process.as_deref().map(|s| normalize_watch(s)).filter(|s| !s.is_empty());
+    let install_folder = input.install_folder.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| derive_install_folder(&exe_path).to_string()).clone();
+
     let game = Game {
         id: id.clone(),
         name,
@@ -128,11 +160,13 @@ pub fn update_game(
         run_as_admin: input.run_as_admin.unwrap_or(false),
         added_at: existing.added_at,
         last_played: existing.last_played,
+        watch_process,
+        install_folder,
     };
 
     conn.execute(
         "UPDATE games SET name = ?2, exe_path = ?3, args = ?4, cover_path = ?5,
-                    banner_path = ?6, is_favorite = ?7, run_as_admin = ?8
+                    banner_path = ?6, is_favorite = ?7, run_as_admin = ?8, watch_process = ?9, install_folder = ?10
              WHERE id = ?1",
         params![
             id,
@@ -143,6 +177,8 @@ pub fn update_game(
             game.banner_path,
             game.is_favorite as i64,
             game.run_as_admin as i64,
+            game.watch_process,
+            game.install_folder,
         ],
     )
     .map_err(|e| format!("Could not update the game: {e}"))?;
@@ -194,3 +230,49 @@ pub fn delete_game(id: String, state: State<'_, AppState>) -> Result<(), String>
     }
     Ok(())
 }
+
+#[tauri::command]
+pub fn open_game_location(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let conn = db::lock_mutex(&state.db)?;
+    let (exe_path, install_folder): (String, String) = conn
+        .query_row(
+            "SELECT exe_path, install_folder FROM games WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "That game no longer exists.".to_string())?;
+    drop(conn);
+
+    let exe = std::path::Path::new(&exe_path);
+    let folder = if install_folder.trim().is_empty() {
+        exe.parent().map(|path| path.to_path_buf()).unwrap_or_default()
+    } else {
+        std::path::PathBuf::from(install_folder.trim())
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = Command::new("explorer.exe");
+        if exe.is_file() {
+            command.arg(format!("/select,{}", exe.display()));
+        } else if folder.is_dir() {
+            command.arg(&folder);
+        } else {
+            return Err("The game file and its install folder could not be found.".into());
+        }
+        command
+            .spawn()
+            .map_err(|e| format!("Could not open File Explorer: {e}"))?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (&exe, &folder);
+        return Err("Opening the file location is only supported on Windows.".into());
+    }
+
+    Ok(())
+}
+

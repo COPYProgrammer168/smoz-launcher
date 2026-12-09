@@ -1,25 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Dices, FolderSearch, Plus, Search, Star } from "lucide-react";
 import GameCard from "../components/GameCard";
 import GameModal from "../components/GameModal";
 import ScanFolderModal from "../components/ScanFolderModal";
-import GlowButton from "../components/GlowButton";
+import Button from "../components/ui/Button";
+import Select from "../components/ui/Select";
+import TextInput from "../components/ui/TextInput";
 import GlassCard from "../components/GlassCard";
 import HudFrame from "../components/HudFrame";
 import { usePlaying } from "../components/PlayingProvider";
 import { cn } from "../lib/cn";
+import { FX, playLaunchEffect } from "../lib/launchFx";
 import { db, type Game, type SessionEvent } from "../lib/db";
+import { gpu, modeLabel, type GpuAdapter, type GpuMode } from "../lib/gpu";
 import { artUrl, formatClock, formatDuration, formatRelative } from "../lib/format";
-
-const field =
-  "h-9 rounded-sm border border-white/10 bg-white/[0.03] px-3 font-hud text-[12px] text-white outline-none transition placeholder:text-[color:var(--accent-soft)]/60 focus:border-[color:var(--accent-soft)]/50";
 
 type Sort = "recent" | "played" | "name" | "added";
 
 export default function LibraryPage() {
   const [games, setGames] = useState<Game[]>([]);
   const [totals, setTotals] = useState<Record<string, number>>({});
+  const [gpuAdapters, setGpuAdapters] = useState<GpuAdapter[]>([]);
+  const [gpuModes, setGpuModes] = useState<Record<string, GpuMode | undefined>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<Sort>("recent");
@@ -28,6 +31,9 @@ export default function LibraryPage() {
   const [scanning, setScanning] = useState(false);
   const [message, setMessage] = useState<{ text: string; ok: boolean } | null>(null);
   const playing = usePlaying();
+  const launchingRef = useRef<Set<string>>(new Set());
+  const unlistenRef = useRef<(() => void) | null>(null);
+  const guardTimers = useRef<number[]>([]);
 
   const refresh = useCallback(async () => {
     try {
@@ -35,6 +41,16 @@ export default function LibraryPage() {
       setGames(list);
       const entries = await Promise.all(list.map(async (game) => [game.id, await db.totalPlaytime(game.id)] as const));
       setTotals(Object.fromEntries(entries));
+      const [preferences, adapters] = await Promise.all([
+        gpu.getBulk(list.map((game) => game.exePath)).catch(() => []),
+        gpu.list().catch(() => []),
+      ]);
+      setGpuAdapters(adapters);
+      setGpuModes(
+        Object.fromEntries(
+          preferences.map((entry) => [entry.path.toLowerCase(), entry.mode]),
+        ),
+      );
     } catch (error) {
       setMessage({
         text: error instanceof Error ? error.message : String(error),
@@ -75,20 +91,75 @@ export default function LibraryPage() {
 
   const selected = games.find((game) => game.id === selectedId) ?? filtered[0] ?? null;
   const selectedPlaying = playing?.gameId === selected?.id ? playing : null;
+  const selectedGpuMode = selected ? gpuModes[selected.exePath.toLowerCase()] : undefined;
+
+  useEffect(
+    () => () => {
+      unlistenRef.current?.();
+      guardTimers.current.forEach((id) => window.clearTimeout(id));
+    },
+    [],
+  );
 
   const play = async (game: Game) => {
+    if (launchingRef.current.has(game.id) || playing?.gameId === game.id) return;
+    launchingRef.current.add(game.id);
     setMessage(null);
+    const handle = playLaunchEffect({ game });
+
+    let finished = false;
+    let safety = 0;
+    const cleanup = () => {
+      unlistenRef.current?.();
+      unlistenRef.current = null;
+    };
+    const markStarted = () => {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(safety);
+      handle.started();
+      const timer = window.setTimeout(() => {
+        launchingRef.current.delete(game.id);
+        guardTimers.current = guardTimers.current.filter((id) => id !== timer);
+      }, 900);
+      guardTimers.current.push(timer);
+    };
+
+    cleanup();
+    void listen<SessionEvent>("session-started", (event) => {
+      if (event.payload.gameId === game.id) markStarted();
+    }).then((off) => {
+      if (finished) off();
+      else unlistenRef.current = off;
+    });
+
+    safety = window.setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      launchingRef.current.delete(game.id);
+      cleanup();
+      handle.timeout();
+    }, FX.safetyMs);
+    guardTimers.current.push(safety);
+
     try {
       await db.launchGame(game.id);
       setSelectedId(game.id);
+      const active = await db.activeSessions();
+      if (active.includes(game.id)) markStarted();
       await refresh();
     } catch (error) {
-      setMessage({ text: error instanceof Error ? error.message : String(error), ok: false });
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(safety);
+      launchingRef.current.delete(game.id);
+      cleanup();
+      handle.failed(error instanceof Error ? error.message : String(error));
     }
   };
 
   const stop = async () => {
-    if (!playing) return;
+    if (!playing.gameId) return;
     try {
       await db.endActiveSession(playing.gameId);
       await refresh();
@@ -107,7 +178,6 @@ export default function LibraryPage() {
   };
 
   const remove = async (game: Game) => {
-    if (!window.confirm(`Remove ${game.name} from the library?`)) return;
     try {
       await db.deleteGame(game.id);
       if (selectedId === game.id) setSelectedId(null);
@@ -119,7 +189,9 @@ export default function LibraryPage() {
 
   const randomGame = () => {
     if (filtered.length === 0) return;
-    setSelectedId(filtered[Math.floor(Math.random() * filtered.length)].id);
+    const game = filtered[Math.floor(Math.random() * filtered.length)];
+    setSelectedId(game.id);
+    void play(game);
   };
 
   const banner = artUrl(selected?.bannerPath ?? selected?.coverPath);
@@ -134,7 +206,7 @@ export default function LibraryPage() {
           <div className="absolute inset-0 bg-gradient-to-r from-[#03060e] via-[#03060e]/80 to-transparent" />
           <div className="scanlines pointer-events-none absolute inset-0 opacity-20" />
           <div className="relative z-10 max-w-xl">
-            <p className="font-hud text-[10px] uppercase tracking-[0.36em] text-[color:var(--accent-soft)]">
+            <p className="font-hud text-[12px] uppercase tracking-[0.36em] text-[color:var(--accent-soft)]">
               {selected ? "Selected title" : "Welcome"}
             </p>
             <h1 className="mt-2 truncate font-display text-3xl tracking-[0.1em] text-white">
@@ -142,24 +214,47 @@ export default function LibraryPage() {
             </h1>
             {selected ? (
               <>
-                <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-hud text-[11px] uppercase tracking-[0.16em] text-hud-muted">
+                <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-hud text-[12px] uppercase tracking-[0.16em] text-hud-muted">
                   <span>Total playtime · {formatDuration(totals[selected.id] ?? 0)}</span>
                   <span>Last played · {formatRelative(selected.lastPlayed)}</span>
                 </div>
+                {selectedGpuMode && (
+                  <div className="mt-3">
+                    <span
+                      className={cn(
+                        "inline-flex items-center rounded-full border px-2.5 py-1 font-hud text-[11px] uppercase tracking-[0.12em]",
+                        selectedGpuMode === "high_performance" &&
+                          "border-[color:var(--accent-soft)]/55 bg-[color:var(--accent-soft)]/10 text-[color:var(--accent-soft)]",
+                        selectedGpuMode === "power_saving" &&
+                          "border-white/15 bg-white/[0.05] text-hud-muted",
+                        selectedGpuMode === "windows_default" &&
+                          "border-white/10 bg-white/[0.03] text-hud-muted/80",
+                        selectedGpuMode === "not_set" &&
+                          "border-[color:var(--accent-warm)]/50 text-[#FF8C9A]",
+                      )}
+                    >
+                      GPU · {modeLabel(selectedGpuMode, gpuAdapters)}
+                    </span>
+                  </div>
+                )}
                 <div className="mt-6 flex items-center gap-3">
                   {selectedPlaying ? (
-                    <GlowButton variant="violet" onClick={() => void stop()}>
+                    <Button variant="danger" onClick={() => void stop()}>
                       Stop · {formatClock(selectedPlaying.elapsedSeconds)}
-                    </GlowButton>
+                    </Button>
                   ) : (
-                    <GlowButton onClick={() => void play(selected)}>Play</GlowButton>
+                    <Button
+                      onClick={() => void play(selected)}
+                    >
+                      Play
+                    </Button>
                   )}
-                  <GlowButton
-                    variant="ghost"
+                  <Button
+                    variant="secondary"
                     onClick={() => setModal({ game: selected })}
                   >
                     Edit
-                  </GlowButton>
+                  </Button>
                 </div>
               </>
             ) : (
@@ -172,43 +267,41 @@ export default function LibraryPage() {
       </HudFrame>
 
       <div className="flex flex-wrap items-center gap-2">
-        <GlowButton icon={<Plus size={14} />} onClick={() => setModal({ game: null })}>
+        <Button icon={<Plus size={14} />} onClick={() => setModal({ game: null })}>
           Add game
-        </GlowButton>
-        <GlowButton variant="ghost" icon={<FolderSearch size={14} />} onClick={() => setScanning(true)}>
+        </Button>
+        <Button variant="secondary" icon={<FolderSearch size={14} />} onClick={() => setScanning(true)}>
           Scan folder
-        </GlowButton>
-        <div className="mx-2 h-6 w-px bg-white/10" />
-        <div className="relative min-w-[180px] flex-1">
-          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-hud-muted" />
-          <input
-            className={`${field} w-full pl-9`}
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search games"
-          />
-        </div>
-        <select
-          className={field}
+        </Button>
+        <div className="mx-2 h-6 w-px bg-[color:var(--border-gold)]" />
+        <TextInput
+          icon={<Search size={14} />}
+          wrapClassName="min-w-[200px] flex-1"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="Search games"
+        />
+        <Select
           value={sort}
-          onChange={(event) => setSort(event.target.value as Sort)}
-        >
-          <option value="recent">Recently played</option>
-          <option value="played">Most played</option>
-          <option value="name">Name</option>
-          <option value="added">Recently added</option>
-        </select>
-        <GlowButton
-          variant="ghost"
+          onChange={(value) => setSort(value as Sort)}
+          options={[
+            { value: "recent", label: "Recently played" },
+            { value: "played", label: "Most played" },
+            { value: "name", label: "Name" },
+            { value: "added", label: "Recently added" },
+          ]}
+        />
+        <Button
+          variant="secondary"
           icon={<Star size={14} fill={favoritesOnly ? "currentColor" : "none"} />}
           onClick={() => setFavoritesOnly((value) => !value)}
           className={favoritesOnly ? "!text-[color:var(--accent-soft)]" : ""}
         >
           Favorites
-        </GlowButton>
-        <GlowButton variant="ghost" icon={<Dices size={14} />} onClick={randomGame}>
+        </Button>
+        <Button variant="secondary" icon={<Dices size={14} />} onClick={() => randomGame()}>
           Random
-        </GlowButton>
+        </Button>
       </div>
 
       {message && (
@@ -234,7 +327,7 @@ export default function LibraryPage() {
           </p>
         </GlassCard>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4 pb-8">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
           {filtered.map((game) => (
             <GameCard
               key={game.id}
@@ -279,3 +372,4 @@ export default function LibraryPage() {
     </section>
   );
 }
+

@@ -1,17 +1,34 @@
+import type { HTMLAttributes, ReactNode } from "react";
 import { cn } from "../lib/cn";
 
-export default function HudFrame({ className, children, label, ...props }: any) {
+interface HudFrameProps extends HTMLAttributes<HTMLDivElement> {
+  label?: ReactNode;
+  accent?: "gold" | "violet";
+  scan?: boolean;
+}
+
+export default function HudFrame({
+  className,
+  children,
+  label,
+  accent = "gold",
+  scan = false,
+  ...props
+}: HudFrameProps) {
   return (
     <div
       className={cn(
-        "rounded-md border bg-[color-panel]/80 p-4 border-[color-panel]/60 shadow-sm",
-        "bg-gradient-b from-[color-panel] to-[color-deep]",
-        className
+        "glass-panel p-4",
+        accent === "violet" && "glass-panel--violet",
+        className,
       )}
       {...props}
     >
+      {scan && (
+        <div className="scanlines pointer-events-none absolute inset-0 rounded-[12px] opacity-[0.06]" />
+      )}
       {label && (
-        <p className="font-hud text-[10px] uppercase tracking-[0.22em] text-[color:var(--accent-soft)] mb-3">
+        <p className="mb-3 font-hud text-[12px] uppercase tracking-[0.22em] text-[color:var(--accent-soft)]">
           {label}
         </p>
       )}

@@ -11,6 +11,8 @@ export interface Game {
   runAsAdmin: boolean;
   addedAt: string;
   lastPlayed: string | null;
+  watchProcess: string | null;
+  installFolder: string;
 }
 
 export interface GameInput {
@@ -21,6 +23,8 @@ export interface GameInput {
   bannerPath?: string | null;
   isFavorite?: boolean | null;
   runAsAdmin?: boolean | null;
+  watchProcess?: string | null;
+  installFolder?: string | null;
 }
 
 export interface Collection {
@@ -108,6 +112,13 @@ export interface SessionEvent {
   elapsedSeconds: number;
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  version: string;
+  body: string | null;
+  date: string | null;
+}
+
 export const db = {
   listGames: () => invoke<Game[]>("list_games"),
   getGame: (id: string) => invoke<Game | null>("get_game", { id }),
@@ -116,6 +127,7 @@ export const db = {
   setGameFavorite: (id: string, isFavorite: boolean) =>
     invoke<void>("set_game_favorite", { id, isFavorite }),
   deleteGame: (id: string) => invoke<void>("delete_game", { id }),
+  openGameLocation: (id: string) => invoke<void>("open_game_location", { id }),
 
   listCollections: () => invoke<Collection[]>("list_collections"),
   getCollection: (id: string) => invoke<Collection | null>("get_collection", { id }),
@@ -155,4 +167,10 @@ export const db = {
     invoke<ArtworkOptions>("artwork_for_game", { id, apiKey }),
   downloadArtwork: (url: string, kind: "cover" | "banner", apiKey: string) =>
     invoke<string>("download_artwork", { url, kind, apiKey }),
+
+  exportBackup: (path: string) => invoke<string>("export_backup", { path }),
+  importBackup: (path: string) => invoke<string>("import_backup", { path }),
+
+  checkForUpdates: () => invoke<UpdateInfo | null>("check_for_updates"),
+  installUpdate: () => invoke<string>("download_and_install_update"),
 };

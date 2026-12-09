@@ -19,7 +19,7 @@ export default function PlaceholderPage({
   return (
     <section className="mx-auto flex min-h-full max-w-5xl flex-col justify-center py-6">
       <header>
-        <p className="font-hud text-[10px] uppercase tracking-[0.4em] text-[color:var(--accent-soft)]">
+        <p className="font-hud text-[12px] uppercase tracking-[0.4em] text-[color:var(--accent-soft)]">
           Module {code}
         </p>
         <h1 className="mt-2 font-display text-3xl tracking-[0.12em] text-white">{title}</h1>
@@ -31,7 +31,7 @@ export default function PlaceholderPage({
           <Icon
             size={38}
             strokeWidth={1}
-            className="text-[color:var(--accent-soft)] drop-shadow-[0_0_14px_rgba(253,199,83,0.35)]"
+            className="text-[color:var(--accent-soft)] drop-shadow-[0_0_14px_rgba(255,212,121,0.35)]"
           />
           <p className="font-display text-sm tracking-[0.3em] text-white/80">AWAITING MODULE</p>
           <p className="max-w-sm text-xs leading-relaxed text-hud-muted">

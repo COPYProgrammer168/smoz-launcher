@@ -1,18 +1,32 @@
-import { Outlet } from "react-router-dom";
+import { useEffect, useRef } from "react";
+import { Outlet, useLocation } from "react-router-dom";
 import Sidebar from "./Sidebar";
 import SpaceBackground from "./SpaceBackground";
 import Titlebar from "./Titlebar";
+import UpdateBanner from "./UpdateBanner";
+import type { ChromePhase } from "../lib/chrome";
 
-export default function AppShell() {
+export default function AppShell({ chrome }: { chrome: ChromePhase }) {
+  const { pathname } = useLocation();
+  const mainRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [pathname]);
+
   return (
-    <div className="relative flex h-full flex-col bg-[color-void] text-[color-hud-text]">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-void text-hud-text">
       <SpaceBackground />
-      <Titlebar />
-      <div className="relative flex min-h-0 flex-1 overflow-y-auto">
-        <Sidebar />
-        <div className="flex-1 p-6">
+      <Titlebar phase={chrome} />
+      <UpdateBanner />
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {chrome !== "loading" && <Sidebar entering={chrome === "exiting"} />}
+        <main
+          ref={mainRef}
+          className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6 pb-14 [scrollbar-gutter:stable]"
+        >
           <Outlet />
-        </div>
+        </main>
       </div>
     </div>
   );

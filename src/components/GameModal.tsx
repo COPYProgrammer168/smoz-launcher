@@ -1,16 +1,17 @@
-import { useState } from "react";
+﻿import { useEffect, useState } from "react";
 import { Image as ImageIcon, Search, X } from "lucide-react";
 import GlowButton from "./GlowButton";
+import Select from "./ui/Select";
 import GlassCard from "./GlassCard";
 import HudFrame from "./HudFrame";
 import { pickExe, pickImage } from "../lib/dialog";
 import { artUrl } from "../lib/format";
 import { db, type ArtworkGame, type ArtworkImage, type ArtworkOptions, type Game } from "../lib/db";
-import { getApiKey } from "../lib/settings";
+import { getApiKey, getGpuDefaults } from "../lib/settings";
+import { gpu, type GpuMode } from "../lib/gpu";
 
-const field =
-  "h-9 w-full rounded-sm border border-white/10 bg-white/[0.03] px-3 font-hud text-[13px] text-white outline-none transition placeholder:text-hud-muted/60 focus:border-[color:var(--accent-soft)]/50 focus:bg-white/[0.06]";
-const label = "font-hud text-[10px] uppercase tracking-[0.24em] text-hud-muted";
+const field = "ui-input h-9 w-full";
+const label = "font-hud text-[12px] uppercase tracking-[0.24em] text-hud-muted";
 
 interface GameModalProps {
   game: Game | null;
@@ -43,8 +44,36 @@ export default function GameModal({
   const [bannerPath, setBannerPath] = useState<string | null>(game?.bannerPath ?? null);
   const [isFavorite, setIsFavorite] = useState(game?.isFavorite ?? false);
   const [runAsAdmin, setRunAsAdmin] = useState(game?.runAsAdmin ?? false);
+  const [watchProcess, setWatchProcess] = useState(game?.watchProcess ?? "");
+  const [installFolder, setInstallFolder] = useState(game?.installFolder ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [gpuMode, setGpuMode] = useState<GpuMode | "">("");
+  const [initialGpuMode, setInitialGpuMode] = useState<GpuMode | "">("");
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      let mode: GpuMode = "not_set";
+      try {
+        if (game) {
+          mode = await gpu.get(game.exePath);
+        } else {
+          const defaults = await getGpuDefaults();
+          mode = defaults.mode;
+        }
+      } catch {
+        mode = game ? "not_set" : "high_performance";
+      }
+      if (active) {
+        setGpuMode(mode);
+        setInitialGpuMode(mode);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [game]);
 
   const [apiKey, setApiKey] = useState("");
   const [artGames, setArtGames] = useState<ArtworkGame[]>([]);
@@ -130,9 +159,21 @@ export default function GameModal({
       setError("A name and executable are required.");
       return;
     }
+    if (gpuMode === "") {
+      setError("Wait for the GPU preference to load, then try again.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
+      const exe = exePath.trim();
+      const gpuChanged = game
+        ? gpuMode !== initialGpuMode || exe !== game.exePath
+        : true;
+      if (gpuChanged) {
+        if (gpuMode === "not_set") await gpu.clear(exe);
+        else await gpu.set(exe, gpuMode);
+      }
       const input = {
         name: name.trim(),
         exePath: exePath.trim(),
@@ -141,6 +182,8 @@ export default function GameModal({
         bannerPath,
         isFavorite,
         runAsAdmin,
+        watchProcess: watchProcess.trim() || null,
+        installFolder: installFolder.trim() || null,
       };
       const saved = game ? await db.updateGame(game.id, input) : await db.createGame(input);
       onSaved(saved);
@@ -160,7 +203,7 @@ export default function GameModal({
               <h2 className="font-display text-xl tracking-[0.1em] text-white">
                 {game ? "Edit Game" : "Add Game"}
               </h2>
-              <p className="mt-1 font-hud text-[11px] uppercase tracking-[0.2em] text-hud-muted">
+              <p className="mt-1 font-hud text-[12px] uppercase tracking-[0.2em] text-hud-muted">
                 Configure the executable and artwork
               </p>
             </div>
@@ -168,7 +211,7 @@ export default function GameModal({
               type="button"
               onClick={onClose}
               aria-label="Close"
-              className="grid h-8 w-8 place-items-center rounded-sm border border-white/10 text-hud-muted transition hover:border-white/30 hover:text-white"
+              className="grid h-8 w-8 place-items-center rounded-[8px] border border-[color:var(--border-gold)] text-hud-muted transition hover:border-[color:var(--accent-soft)]/50 hover:text-white"
             >
               <X size={15} />
             </button>
@@ -206,6 +249,33 @@ export default function GameModal({
               </div>
             </div>
 
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <p className={label}>Watch process (optional)</p>
+                <input
+                  className={`${field} mt-2`}
+                  value={watchProcess}
+                  onChange={(event) => setWatchProcess(event.target.value)}
+                  placeholder="e.g. game.exe"
+                />
+                <p className="mt-1 font-hud text-[12px] text-hud-muted/70">
+                  Tracks the real game process so the session ends when the game closes, even if its launcher stays open.
+                </p>
+              </div>
+              <div>
+                <p className={label}>Install folder (optional)</p>
+                <input
+                  className={`${field} mt-2`}
+                  value={installFolder}
+                  onChange={(event) => setInstallFolder(event.target.value)}
+                  placeholder="Auto: folder of the executable"
+                />
+                <p className="mt-1 font-hud text-[12px] text-hud-muted/70">
+                  Detects the running game from its install directory.
+                </p>
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-6">
               <label className="flex items-center gap-2 font-hud text-[12px] uppercase tracking-[0.14em] text-hud-muted">
                 <input
@@ -227,15 +297,40 @@ export default function GameModal({
               </label>
             </div>
 
+            <div>
+              <p className={label}>GPU preference</p>
+              {gpuMode === "" ? (
+                <div className="ui-select mt-2 max-w-[280px] opacity-50">
+                  <div className="ui-select__trigger">Loading...</div>
+                </div>
+              ) : (
+                <Select
+                  label="GPU preference"
+                  value={gpuMode}
+                  className="mt-2 max-w-[280px]"
+                  onChange={(value) => setGpuMode(value as GpuMode)}
+                  options={[
+                    ...(game ? [{ value: "not_set", label: "Not set" }] : []),
+                    { value: "high_performance", label: "High performance" },
+                    { value: "power_saving", label: "Power saving" },
+                    { value: "windows_default", label: "Windows default" },
+                  ]}
+                />
+              )}
+              <p className="mt-1 font-hud text-[12px] text-hud-muted/70">
+                Which GPU Windows should use. Applied the next time this game starts.
+              </p>
+            </div>
+
             <div className="grid grid-cols-2 gap-4">
               {(["cover", "banner"] as const).map((kind) => {
                 const path = kind === "cover" ? coverPath : bannerPath;
                 const url = artUrl(path);
                 return (
-                  <div key={kind} className="rounded-sm border border-white/[0.08] p-3">
+                  <div key={kind} className="rounded-[8px] border border-[color:var(--border-gold)] p-3">
                     <p className={label}>{kind === "cover" ? "Cover" : "Banner"}</p>
                     <div className="mt-2 flex h-20 items-center gap-3">
-                      <div className="grid h-20 w-14 shrink-0 place-items-center overflow-hidden rounded-sm border border-white/10 bg-white/[0.03]">
+                      <div className="grid h-20 w-14 shrink-0 place-items-center overflow-hidden rounded-[8px] border border-[color:var(--border-gold)] bg-white/[0.04]">
                         {url ? (
                           <img src={url} alt="" className="h-full w-full object-cover" />
                         ) : (
@@ -256,7 +351,7 @@ export default function GameModal({
                             onClick={() =>
                               kind === "cover" ? setCoverPath(null) : setBannerPath(null)
                             }
-                            className="text-left font-hud text-[10px] uppercase tracking-[0.16em] text-hud-muted hover:text-red-400"
+                            className="text-left font-hud text-[12px] uppercase tracking-[0.16em] text-hud-muted hover:text-red-400"
                           >
                             Clear
                           </button>
@@ -268,7 +363,7 @@ export default function GameModal({
               })}
             </div>
 
-            <div className="rounded-sm border border-white/[0.08] p-3">
+            <div className="rounded-[8px] border border-[color:var(--border-gold)] p-3">
               <div className="flex items-center justify-between gap-3">
                 <p className={label}>SteamGridDB artwork</p>
                 <GlowButton
@@ -288,7 +383,7 @@ export default function GameModal({
                       key={entry.id}
                       type="button"
                       onClick={() => void selectArtGame(entry.id)}
-                      className="rounded-sm border border-white/10 px-3 py-1.5 font-hud text-[11px] text-white/80 transition hover:border-[color:var(--accent-soft)]/50 hover:text-white"
+                      className="rounded-[8px] border border-[color:var(--border-gold)] px-3 py-1.5 font-hud text-[12px] text-white/80 transition hover:border-[color:var(--accent-soft)]/50 hover:text-white"
                     >
                       {entry.name}
                     </button>
@@ -299,7 +394,7 @@ export default function GameModal({
                 <div className="mt-3 space-y-3">
                   {(["cover", "banner"] as const).map((kind) => (
                     <div key={kind}>
-                      <p className="mb-2 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                      <p className="mb-2 font-hud text-[12px] uppercase tracking-[0.18em] text-hud-muted">
                         {kind}
                       </p>
                       <div className="flex max-h-32 gap-2 overflow-x-auto pb-1">
@@ -309,7 +404,7 @@ export default function GameModal({
                             type="button"
                             title="Use this image"
                             onClick={() => void downloadArt(image, kind)}
-                            className="h-20 w-14 shrink-0 overflow-hidden rounded-sm border border-white/10 transition hover:border-[color:var(--accent-soft)]/60 hover:shadow-[0_0_12px_rgba(253,199,83,0.25)]"
+                            className="h-20 w-14 shrink-0 overflow-hidden rounded-[8px] border border-[color:var(--border-gold)] transition hover:border-[color:var(--accent-soft)]/60 hover:shadow-[0_0_12px_rgba(255,212,121,0.25)]"
                           >
                             <img
                               src={image.thumb}
@@ -320,7 +415,7 @@ export default function GameModal({
                           </button>
                         ))}
                         {artOptions[kind].length === 0 && (
-                          <p className="font-hud text-[11px] text-hud-muted">No images returned.</p>
+                          <p className="font-hud text-[12px] text-hud-muted">No images returned.</p>
                         )}
                       </div>
                     </div>
@@ -349,3 +444,4 @@ export default function GameModal({
     </div>
   );
 }
+

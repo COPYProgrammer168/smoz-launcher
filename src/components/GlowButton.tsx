@@ -1,25 +1,18 @@
-import { cn } from "../lib/cn";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
+import Button, { type ButtonVariant } from "./ui/Button";
 
-export default function GlowButton({
-  type,
-  size,
-  className,
-  onClick,
-  ...props
-}: any) {
-  return (
-    <button
-      type={type}
-      size={size}
-      onClick={onClick}
-      className={cn(
-        "grid h-full w-11 place-items-center border-l border-white/[0.06] text-hud-muted transition-colors disabled:opacity-30",
-        "hover:bg-white/[0.06] hover:text-[color:var(--accent-strong)]",
-        "disabled:opacity-30"
-      )}
-      {...props}
-    >
-      {children}
-    </button>
-  );
+interface GlowButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: "primary" | "violet" | "ghost";
+  size?: "sm" | "md" | "lg";
+  icon?: ReactNode;
+}
+
+const variantMap: Record<NonNullable<GlowButtonProps["variant"]>, ButtonVariant> = {
+  primary: "primary",
+  violet: "danger",
+  ghost: "ghost",
+};
+
+export default function GlowButton({ variant = "primary", ...props }: GlowButtonProps) {
+  return <Button variant={variantMap[variant]} {...props} />;
 }

@@ -3,14 +3,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::commands::games::{map_game, COLUMNS as GAME_COLUMNS};
+use crate::commands::games::{derive_install_folder, normalize_watch, COLUMNS as GAME_COLUMNS};
 use crate::commands::sessions as session_db;
 use crate::db::models::{Game, Session};
-use crate::db::{self};
+use crate::db;
 use crate::state::{AppState, TrackedGame};
 
 #[derive(Debug, Clone, Serialize)]
@@ -21,189 +20,15 @@ pub struct SessionEvent {
     pub elapsed_seconds: i64,
 }
 
-fn process_snapshot() -> HashMap<u32, (u32, String)> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
+// ---------------------------------------------------------------------------
+// Windows helpers
+// ---------------------------------------------------------------------------
 
-    let mut result = HashMap::new();
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return result;
-        };
-        if snapshot.is_invalid() {
-            return result;
-        }
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snapshot, &mut entry).is_err() {
-            let _ = CloseHandle(snapshot);
-            return result;
-        }
-        loop {
-            let name = String::from_utf16_lossy(&entry.szExeFile)
-                .trim_end_matches('\0')
-                .to_string();
-            result.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
-            if Process32NextW(snapshot, &mut entry).is_err() {
-                break;
-            }
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    result
-}
-
-fn is_descendant(pid: u32, root: u32, snapshot: &HashMap<u32, (u32, String)>) -> bool {
-    let mut current = pid;
-    for _ in 0..40 {
-        match snapshot.get(&current) {
-            Some((parent, _)) if *parent == root => return true,
-            Some((parent, _)) if *parent != 0 && *parent != current => current = *parent,
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn is_alive(track: &TrackedGame, snapshot: &HashMap<u32, (u32, String)>) -> bool {
-    if let Some(root) = track.root_pid {
-        if snapshot.contains_key(&root) {
-            return true;
-        }
-        if snapshot
-            .keys()
-            .any(|pid| is_descendant(*pid, root, snapshot))
-        {
-            return true;
-        }
-    }
-    // Fallback: check by install folder process presence
-    snapshot.iter().any(|(pid, (_, name))| {
-        !track.baseline.contains(pid) && name.eq_ignore_ascii_case(&track.exe_name)
-    })
-}
-
-/// Get the install folder for a game (the folder containing the exe)
-fn get_install_folder(exe_path: &str) -> String {
-    Path::new(exe_path)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "C:\\".to_string())
-}
-
-/// Spawn a game process using a Job Object on Windows so all child processes are tracked.
-/// Returns the root PID and the Job Object handle.
 #[cfg(windows)]
-fn spawn_process_with_job(game: &Game) -> Result<(u32, windows::Win32::System::Job::JobObject), String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Job::{
-        AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    };
-    use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::PCWSTR;
-
-    let exe_path = &game.exe_path;
-    let args = &game.args;
-    let working_dir = Path::new(exe_path)
-        .parent()
-        .unwrap_or_else(|| Path::new("C:\\"))
-        .to_string_lossy()
-        .into_owned();
-
-    // Create the job object
-    let job = match windows::Win32::System::Job::JobObject::open(false) {
-        Ok(j) => j,
-        Err(_) => {
-            // Fallback to regular spawn if job creation fails
-            let child = Command::new(exe_path)
-                .args(parse_args(args))
-                .current_dir(&working_dir)
-                .spawn()
-                .map_err(|e| format!("Could not start {}: {e}", game.name))?;
-            let pid = child.id();
-            // Return a PID with a dummy job handle
-            return Ok((pid, windows::Win32::System::Job::JobObject::default()));
-        }
-    };
-
-    // Build the command line for CreateProcessW
-    let wide_exe: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide_args: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let mut startup_info = std::mem::zeroed();
-    startup_info.cb = std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32;
-    startup_info.dwFlags = windows::Win32::System::Threading::STARTF_USESHOWWINDOW;
-    startup_info.wShowWindow = SW_SHOWNORMAL;
-
-    let mut process_info = std::mem::zeroed();
-
-    let result = unsafe {
-        CreateProcessW(
-            PCWSTR(wide_exe.as_ptr()),
-            PCWSTRL(wide_args.as_ptr()),
-            None,
-            None,
-            false,
-            CREATE_NEW_CONSOLE,
-            None,
-            PCWSTR(working_dir.as_ptr()),
-            &mut startup_info,
-            &mut process_info,
-        )
-    };
-
-    let pid = process_info.dwProcessId;
-
-    // Associate the process with the job object
-    let _ = unsafe {
-        AssignProcessToJobObject(job.as_raw(), windows::core::HANDLE(process_info.dwProcessId))
-    };
-
-    Ok((pid, job))
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(not(windows))]
-fn spawn_process_with_job(game: &Game) -> Result<(u32, windows::Win32::System::Job::JobObject), String> {
-    let child = Command::new(&game.exe_path)
-        .args(parse_args(&game.args))
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {e}", game.name))?;
-    let pid = child.id();
-    Ok((pid, windows::Win32::System::Job::JobObject::default()))
-}
-
-/// Regular spawn (used as fallback when job object isn't available)
-#[cfg(windows)]
-fn spawn_process_regular(game: &Game) -> Result<Option<u32>, String> {
-    let child = Command::new(&game.exe_path)
-        .args(parse_args(&game.args))
-        .current_dir(
-            Path::new(&game.exe_path)
-                .parent()
-                .unwrap_or_else(|| Path::new("C:\\")),
-        )
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {e}", game.name))?;
-    Ok(Some(child.id()))
-}
-
-#[cfg(not(windows))]
-fn spawn_process_regular(game: &Game) -> Result<Option<u32>, String> {
-    let child = Command::new(&game.exe_path)
-        .args(parse_args(&game.args))
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {e}", game.name))?;
-    Ok(Some(child.id()))
-}
-
-/// Parse command-line arguments, respecting quoted strings
 fn parse_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -212,359 +37,551 @@ fn parse_args(input: &str) -> Vec<String> {
         match ch {
             '"' => quoted = !quoted,
             c if c.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
-                }
+                if !current.is_empty() { args.push(std::mem::take(&mut current)); }
             }
             c => current.push(c),
         }
     }
-    if !current.is_empty() {
-        args.push(current);
-    }
+    if !current.is_empty() { args.push(current); }
     args
 }
 
+// PID -> (parent PID, exe name)
 #[cfg(windows)]
-fn find_install_folder(exe_path: &str) -> String {
-    let exe = Path::new(exe_path);
-    exe.parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "C:\\".to_string())
-}
-
-#[cfg(not(windows))]
-fn find_install_folder(exe_path: &str) -> String {
-    exe_path.to_string()
-}
-
-/// Check if any tracked process is still alive via the Job Object
-#[cfg(windows)]
-fn check_job_object_alive(job: windows::Win32::System::Job::JobObject) -> bool {
-    use windows::Win32::System::Job::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
+fn process_snapshot() -> HashMap<u32, (u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
-
-    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-    let result = unsafe {
-        job.query_basic_job_object(
-            windows::Win32::System::Job::JobObjectBasicAccountingInformation,
-            Some(&mut accounting),
-        )
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
-
-    match result {
-        Ok(_) => accounting.ActiveProcesses > 0,
-        Err(_) => false,
+    let mut result = HashMap::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return result };
+        if snapshot.is_invalid() { return result; }
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snapshot, &mut entry).is_err() { let _ = CloseHandle(snapshot); return result; }
+        loop {
+            let name = String::from_utf16_lossy(&entry.szExeFile).trim_end_matches('\0').to_string();
+            result.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+            if Process32NextW(snapshot, &mut entry).is_err() { break; }
+        }
+        let _ = CloseHandle(snapshot);
     }
+    result
 }
 
 #[cfg(not(windows))]
-fn check_job_object_alive(_job: windows::Win32::System::Job::JobObject) -> bool {
+fn process_snapshot() -> HashMap<u32, (u32, String)> { HashMap::new() }
+
+fn is_descendant(pid: u32, root: u32, snap: &HashMap<u32, (u32, String)>) -> bool {
+    // walk up the tree; root itself is also a match
+    let mut cur = pid;
+    for _ in 0..64 {
+        if cur == root { return true; }
+        match snap.get(&cur) {
+            Some((p, _)) if *p != 0 && *p != cur => cur = *p,
+            _ => return false,
+        }
+    }
     false
 }
 
-/// Emits session-started or session-ended events
-fn emit_session_event(
-    app: &AppHandle,
-    game_id: &str,
-    session_id: &str,
-    elapsed: i64,
-    event: &str,
-) {
-    let _ = app.emit(
-        event,
-        SessionEvent {
-            game_id: game_id.to_string(),
-            session_id: session_id.to_string(),
-            elapsed_seconds: elapsed,
-        },
-    );
-}
+// ---------------------------------------------------------------------------
+// Windows Job Object (correct Win32_System_JobObjects API)
+// ---------------------------------------------------------------------------
 
-/// End a session and emit the session-ended event
-fn end_session_inner(
-    id: String,
-    app: &AppHandle,
-    state: State<'_, AppState>,
-) -> i64 {
-    let track = state
-        .running
-        .lock()
-        .map_err(|_| "Tracker unavailable.".to_string())?
-        .remove(&id)
-        .ok_or_else(|| "That game is not playing.".to_string())
-        .unwrap_or_else(|_| {
-            // Return 0 if not found
-            emit_session_event(&app, &id, &id, 0, "session-ended");
-            return 0;
-        });
-
-    let seconds = session_db::elapsed_seconds(&track.started_at);
-    {
-        let conn = db::lock_mutex(&state.db)?;
-        session_db::finish(&conn, &track.session_id, seconds);
+#[cfg(windows)]
+fn create_job() -> Option<usize> {
+    use windows::Win32::System::JobObjects::CreateJobObjectW;
+    use windows::core::PCWSTR;
+    match unsafe { CreateJobObjectW(None, PCWSTR::null()) } {
+        Ok(h) if !h.is_invalid() => Some(h.0 as usize),
+        _ => None,
     }
-    emit_session_event(&app, &track.game_id, &track.session_id, seconds, "session-ended");
-    seconds
 }
 
-#[tauri::command]
-pub fn launch_game(
-    id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Session, String> {
-    let game = {
-        let conn = db::lock_mutex(&state.db)?;
-        conn.query_row(
-            &format!("SELECT {GAME_COLUMNS} FROM games WHERE id = ?1"),
-            rusqlite::params![id],
-            map_game,
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "That game no longer exists.".to_string())?
+#[cfg(windows)]
+fn job_active_processes(job: usize) -> Option<u32> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicAccountingInformation,
     };
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let r = unsafe {
+        QueryInformationJobObject(
+            Some(HANDLE(job as *mut core::ffi::c_void)),
+            JobObjectBasicAccountingInformation,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            None,
+        )
+    };
+    match r { Ok(()) => Some(info.ActiveProcesses), Err(_) => None }
+}
 
-    if state
-        .running
-        .lock()
-        .map_err(|_| "Tracker unavailable.".to_string())?
-        .contains_key(&id)
-    {
-        return Err(format!("{} is already playing.", game.name));
+#[cfg(windows)]
+fn job_terminate(job: usize) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::TerminateJobObject;
+    unsafe { let _ = TerminateJobObject(HANDLE(job as *mut core::ffi::c_void), 0); }
+}
+
+#[cfg(windows)]
+fn job_close(job: usize) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    unsafe { let _ = CloseHandle(HANDLE(job as *mut core::ffi::c_void)); }
+}
+
+#[cfg(windows)]
+fn assign_to_job(job: usize, process_handle: usize) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    unsafe {
+        AssignProcessToJobObject(
+            HANDLE(job as *mut core::ffi::c_void),
+            HANDLE(process_handle as *mut core::ffi::c_void),
+        ).is_ok()
     }
+}
 
-    {
-        let conn = db::lock_mutex(&state.db)?;
-        let open: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE game_id = ?1 AND ended_at IS NULL)",
-                rusqlite::params![id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if open {
+// ---------------------------------------------------------------------------
+// Spawning
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn is_elevation_required(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(740)
+}
+
+#[cfg(windows)]
+fn spawn_elevated(game: &Game) -> Result<u32, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::GetProcessId;
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb_w = wide("runas");
+    let exe_w = wide(&game.exe_path);
+    let args_w = if game.args.trim().is_empty() { Vec::new() } else { wide(&game.args) };
+    let dir = Path::new(&game.exe_path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "C:\\".into());
+    let dir_w = wide(&dir);
+
+    let mut info = SHELLEXECUTEINFOW::default();
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = PCWSTR(verb_w.as_ptr());
+    info.lpFile = PCWSTR(exe_w.as_ptr());
+    info.lpParameters = if args_w.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) };
+    info.lpDirectory = PCWSTR(dir_w.as_ptr());
+    info.nShow = SW_SHOWNORMAL.0 as i32;
+
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        let code = error.code().0 as u32 & 0xFFFF;
+        if code == 1223 {
             return Err(format!(
-                "{} has an unfinished session. It will be closed on the next launch check.",
+                "Administrator permission is required to start {}. The elevation prompt was cancelled.",
                 game.name
             ));
         }
+        return Err(format!("Could not start {} as administrator: {error}", game.name));
+    }
+
+    if info.hProcess.is_invalid() {
+        return Err(format!(
+            "Could not start {} as administrator: the process did not start.",
+            game.name
+        ));
+    }
+    let pid = unsafe { GetProcessId(info.hProcess) };
+    unsafe {
+        let _ = CloseHandle(info.hProcess);
+    }
+    if pid == 0 {
+        return Err(format!(
+            "Could not determine the process ID for {} after elevation.",
+            game.name
+        ));
+    }
+    Ok(pid)
+}
+
+fn spawn_regular(game: &Game) -> Result<Option<u32>, String> {
+    #[cfg(windows)]
+    if game.run_as_admin {
+        return spawn_elevated(game).map(Some);
+    }
+    let dir = Path::new(&game.exe_path).parent().unwrap_or_else(|| Path::new("C:\\"));
+    match Command::new(&game.exe_path)
+        .args(parse_args(&game.args))
+        .current_dir(dir)
+        .spawn()
+    {
+        Ok(child) => Ok(Some(child.id())),
+        Err(error) => {
+            #[cfg(windows)]
+            if is_elevation_required(&error) {
+                return spawn_elevated(game).map(Some);
+            }
+            Err(format!("Could not start {}: {error}", game.name))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_with_job(game: &Game) -> Result<(Option<u32>, Option<usize>), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, CREATE_NEW_CONSOLE, CREATE_SUSPENDED,
+        ResumeThread,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    // Elevated games are started through UAC, so they cannot be put in a job
+    // object from this non-elevated process. The monitor tracks them by PID/tree.
+    if game.run_as_admin {
+        return Ok((Some(spawn_elevated(game)?), None));
+    }
+
+    // Create the job FIRST so there's no race where the child creates grand-children
+    // before being assigned.
+    let job = create_job();
+
+    let exe_w = wide(&game.exe_path);
+    let cmdline_owned = format!("\"{}\" {}", game.exe_path, game.args).trim().to_string();
+    let mut cmdline_w: Vec<u16> = cmdline_owned.encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w = wide(Path::new(&game.exe_path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()).as_str());
+
+    let mut si = STARTUPINFOW::default();
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = windows::Win32::System::Threading::STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL.0 as u16;
+
+    let mut pi = PROCESS_INFORMATION::default();
+    // CREATE_SUSPENDED: assign to job while suspended, then resume => no child can escape.
+    let started = unsafe {
+        CreateProcessW(
+            PCWSTR(exe_w.as_ptr()),
+            Some(windows::core::PWSTR(cmdline_w.as_mut_ptr())),
+            None, None, false,
+            CREATE_NEW_CONSOLE | CREATE_SUSPENDED,
+            None,
+            PCWSTR(dir_w.as_ptr()),
+            &si, &mut pi,
+        )
+    };
+    if let Err(error) = started {
+        if let Some(j) = job { job_close(j); }
+        // The executable itself requires administrator rights: retry through UAC.
+        if error.code().0 as u32 & 0xFFFF == 740 {
+            return spawn_elevated(game).map(|pid| (Some(pid), None));
+        }
+        // Fallback: normal spawn (e.g. some launchers dislike suspended)
+        let pid = spawn_regular(game)?;
+        return Ok((pid, None));
+    }
+    let pid = pi.dwProcessId;
+    let mut attached = false;
+    if let Some(j) = job {
+        attached = assign_to_job(j, pi.hProcess.0 as usize);
+        if !attached {
+            // Could not assign (e.g. already in another job) - close job, keep process
+            job_close(j);
+            unsafe { let _ = ResumeThread(pi.hThread); }
+            unsafe { let _ = CloseHandle(pi.hProcess); let _ = CloseHandle(pi.hThread); }
+            return Ok((Some(pid), None));
+        }
+    }
+    unsafe { let _ = ResumeThread(pi.hThread); }
+    unsafe { let _ = CloseHandle(pi.hProcess); let _ = CloseHandle(pi.hThread); }
+    Ok((Some(pid), if attached { job } else { None }))
+}
+
+#[cfg(not(windows))]
+fn spawn_with_job(game: &Game) -> Result<(Option<u32>, Option<usize>), String> {
+    Ok((spawn_regular(game)?, None))
+}
+
+// ---------------------------------------------------------------------------
+// Liveness
+// ---------------------------------------------------------------------------
+
+fn watch_alive(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> Option<u32> {
+    let w = track.watch_process.as_deref().filter(|s| !s.is_empty())?;
+    let want = w.rsplit('\\').next().unwrap_or(w).to_ascii_lowercase();
+    snap.iter()
+        .filter(|(pid, _)| !track.baseline.contains(pid))
+        .find(|(_, (_, name))| name.eq_ignore_ascii_case(&want))
+        .map(|(pid, _)| *pid)
+}
+
+fn root_tree_alive(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> bool {
+    let Some(root) = track.root_pid else { return false };
+    if snap.contains_key(&root) { return true; }
+    snap.keys().any(|pid| is_descendant(*pid, root, snap))
+}
+
+fn install_folder_process(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> Option<u32> {
+    // A new process running from inside the game folder (exe path unknown via ToolHelp,
+    // so match on the exe file name / any new process that is NOT in baseline and whose
+    // name matches the game exe or the watch name). Folder equality is strengthened by
+    // also accepting any new process when the install folder is set and it's not a known
+    // system helper - kept conservative: match exe_name or watch_process.
+    snap.iter()
+        .filter(|(pid, _)| !track.baseline.contains(pid))
+        .find(|(_, (_, name))| {
+            name.eq_ignore_ascii_case(&track.exe_name)
+                || track.watch_process.as_deref().map(|w| name.eq_ignore_ascii_case(w)).unwrap_or(false)
+        })
+        .map(|(pid, _)| *pid)
+}
+
+// ---------------------------------------------------------------------------
+// Session ending (single source of truth)
+// ---------------------------------------------------------------------------
+
+fn close_job_for(track: &TrackedGame, kill: bool) {
+    #[cfg(windows)]
+    if let Some(job) = track.job_handle {
+        if kill { job_terminate(job); }
+        job_close(job);
+    }
+    #[cfg(not(windows))]
+    let _ = kill;
+}
+
+fn kill_tracked(track: &TrackedGame) {
+    close_job_for(track, true);
+    let snap = process_snapshot();
+    // Kill any tracked / watched / descendant PIDs we know (belt & braces if job missing)
+    let mut to_kill: Vec<u32> = Vec::new();
+    if let Some(r) = track.root_pid { to_kill.push(r); }
+    for pid in &track.tracked_pids { if !to_kill.contains(pid) { to_kill.push(*pid); } }
+    if let Some(r) = track.root_pid {
+        for pid in snap.keys() { if is_descendant(*pid, r, &snap) && !to_kill.contains(pid) { to_kill.push(*pid); } }
+    }
+    if let Some(w) = watch_alive(track, &snap) { if !to_kill.contains(&w) { to_kill.push(w); } }
+    for pid in to_kill {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+            if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+                unsafe { let _ = TerminateProcess(h, 1); let _ = CloseHandle(h); }
+            }
+        }
+        #[cfg(not(windows))]
+        { let _ = pid; }
+    }
+}
+
+fn finish_and_emit(app: &AppHandle, state: &AppState, id: &str) -> Option<(String, String, i64)> {
+    let track = {
+        let mut map = state.running.lock().ok()?;
+        map.remove(id)?
+    };
+    let seconds = session_db::elapsed_seconds(&track.started_at);
+    if let Ok(conn) = db::lock_mutex(&state.db) {
+        session_db::finish(&conn, &track.session_id, seconds);
+    }
+    let _ = app.emit("session-ended", SessionEvent { game_id: track.game_id.clone(), session_id: track.session_id.clone(), elapsed_seconds: seconds });
+    close_job_for(&track, false);
+    app.state::<crate::metrics::MetricsService>().sync_lifecycle(app);
+    Some((track.game_id.clone(), track.session_id.clone(), seconds))
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn launch_game(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<Session, String> {
+    let game = {
+        let conn = db::lock_mutex(&state.db)?;
+        query_game(&conn, &id).ok_or_else(|| "That game no longer exists.".to_string())?
+    };
+
+    {
+        let running = state.running.lock().map_err(|_| "Tracker unavailable.".to_string())?;
+        if running.contains_key(&id) { return Err(format!("{} is already playing.", game.name)); }
     }
 
     if !Path::new(&game.exe_path).is_file() {
         return Err("The executable could not be found. Update its path in Edit Game.".into());
     }
 
-    let exe_name = Path::new(&game.exe_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("game.exe")
-        .to_string();
-    let install_folder = get_install_folder(&game.exe_path);
+    crate::commands::gpu::apply_default_if_unset(&app, &game.exe_path);
 
-    // If a "watch process" is configured for this game, use it
-    let watch_process = game.watch_process.clone();
+    let exe_name = Path::new(&game.exe_path).file_name().and_then(|n| n.to_str()).unwrap_or("game.exe").to_string();
+    let watch_process = game.watch_process.as_deref().map(normalize_watch).filter(|s| !s.is_empty());
+    let install_folder = if !game.install_folder.trim().is_empty() { game.install_folder.clone() } else { derive_install_folder(&game.exe_path).to_string() };
 
-    let (root_pid, job_handle) = if !watch_process.is_empty() {
-        // Use watch-process mode: spawn normally, watch for specific process name
-        spawn_process_regular(&game)?
+    // Baseline BEFORE spawn: PIDs + exe names already running that look like this game.
+    let before = process_snapshot();
+    let baseline: HashSet<u32> = before.iter()
+        .filter(|(_, (_, name))| name.eq_ignore_ascii_case(&exe_name)
+            || watch_process.as_deref().map(|w| name.eq_ignore_ascii_case(w)).unwrap_or(false))
+        .map(|(pid, _)| *pid).collect();
+    let (root_pid, job_handle) = if watch_process.is_some() {
+        (spawn_regular(&game)?, None)
     } else {
-        // Try job object first, fall back to regular spawn
-        match spawn_process_with_job(&game) {
-            Ok((pid, job)) => (pid, Some(job)),
-            Err(_) => spawn_process_regular(&game)?,
-        }
+        spawn_with_job(&game)?
     };
-
-    let baseline: HashSet<u32> = process_snapshot()
-        .into_iter()
-        .filter(|(_, (_, name))| name.eq_ignore_ascii_case(&exe_name))
-        .map(|(pid, _)| pid)
-        .collect();
 
     let session = {
         let conn = db::lock_mutex(&state.db)?;
         session_db::start(&conn, &id)?
     };
 
-    state
-        .running
-        .lock()
-        .map_err(|_| "Tracker unavailable.".to_string())?
-        .insert(
-            id.clone(),
-            TrackedGame {
-                game_id: id.clone(),
-                session_id: session.id.clone(),
-                root_pid,
-                job_handle,
-                exe_name,
-                watch_process: watch_process.clone(),
-                baseline,
-                install_folder,
-                started_at: session.started_at.clone(),
-                last_heartbeat: Instant::now(),
-                tracked_pids: baseline.clone(),
-            },
-        );
+    let mut tracked = baseline.clone();
+    if let Some(r) = root_pid { if r != 0 { tracked.insert(r); } }
 
-    let _ = app.emit(
-        "session-started",
-        SessionEvent {
-            game_id: id,
-            session_id: session.id.clone(),
-            elapsed_seconds: 0,
-        },
-    );
+    // Seed last-seen so the 60s grace timer starts from launch.
+    state.running.lock().map_err(|_| "Tracker unavailable.".to_string())?.insert(id.clone(), TrackedGame {
+        game_id: id.clone(),
+        session_id: session.id.clone(),
+        root_pid,
+        job_handle,
+        exe_name,
+        watch_process: watch_process.clone(),
+        baseline,
+        install_folder,
+        started_at: session.started_at.clone(),
+        last_heartbeat: Instant::now(),
+        game_seen: false,
+        last_game_seen: Instant::now(),
+        tracked_pids: tracked,
+    });
 
+    let _ = app.emit("session-started", SessionEvent { game_id: id.clone(), session_id: session.id.clone(), elapsed_seconds: 0 });
+    app.state::<crate::metrics::MetricsService>().sync_lifecycle(&app);
+    eprintln!("[session] started game={id} session={} root_pid={:?} job={} watch={:?}", session.id, root_pid, job_handle.is_some(), watch_process);
     Ok(session)
+}
+
+fn query_game(conn: &rusqlite::Connection, id: &str) -> Option<Game> {
+    conn.query_row(
+        &format!("SELECT {GAME_COLUMNS} FROM games WHERE id = ?1"),
+        rusqlite::params![id],
+        crate::commands::games::map_game,
+    ).ok()
 }
 
 #[tauri::command]
 pub fn active_sessions(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    Ok(state
-        .running
-        .lock()
-        .map_err(|_| "Tracker unavailable.".to_string())?
-        .keys()
-        .cloned()
-        .collect())
+    Ok(state.running.lock().map_err(|_| "Tracker unavailable.".to_string())?.keys().cloned().collect())
 }
 
 #[tauri::command]
-pub fn end_active_session(
-    id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let seconds = end_session_inner(id, &app, state);
+pub fn end_active_session(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // Kill the whole tracked set first, then end the session.
+    {
+        let running = state.running.lock().map_err(|_| "Tracker unavailable.".to_string())?;
+        if let Some(t) = running.get(&id) { kill_tracked(&t.clone()); }
+    }
+    let _ = finish_and_emit(&app, &state, &id);
     Ok(())
 }
 
-/// End a session by game ID
-#[tauri::command]
-pub fn end_session_by_id(
-    id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let seconds = end_session_inner(id, &app, state);
-    Ok(())
-}
+// ---------------------------------------------------------------------------
+// Monitor thread
+// ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub fn start_session(game_id: String, state: State<'_, AppState>) -> Result<Session, String> {
-    let conn = db::lock_mutex(&state.db)?;
-    start(&conn, &game_id)
-}
-
-/// Monitor running games in a separate thread
 pub fn start_monitor(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
-
         let state = app.state::<AppState>();
-        let ids: Vec<String> = match state.running.lock() {
-            Ok(map) => map.keys().cloned().collect(),
-            Err(_) => continue,
-        };
-        if ids.is_empty() {
-            continue;
-        }
-
-        let snapshot = process_snapshot();
+        let ids: Vec<String> = match state.running.lock() { Ok(m) => m.keys().cloned().collect(), Err(_) => continue };
+        if ids.is_empty() { continue; }
+        let snap = process_snapshot();
 
         for id in ids {
-            let mut map: std::sync::MutexGuard<'_, HashMap<String, TrackedGame>> =
-                match state.running.lock() {
-                    Ok(map) => map,
-                    Err(_) => break,
-                };
-            let Some(track) = map.get_mut(&id) else {
-                continue;
-            };
+            // Snapshot the track (clone) without holding the lock during work.
+            let track_opt = { state.running.lock().ok().and_then(|m| m.get(&id).cloned()) };
+            let Some(track) = track_opt else { continue };
 
-            // First check: Job Object tracking on Windows
-            #[cfg(windows)]
-            if let Some(job) = track.job_handle.as_ref() {
-                if !check_job_object_alive(job.clone()) {
-                    // Job object has no active processes - end session
-                    let seconds = end_session_inner(id.clone(), &app, state.clone());
-                    map.remove(&id);
-                    drop(map);
-                    continue;
+            let mut verdict: Option<&str> = None; // reason when ending
+            let mut alive = false;
+
+            // 1) Watch-process (highest priority). When configured, once the game
+            // process has been seen it becomes the authority on liveness: many
+            // launchers stay open after the game closes, and must not keep the
+            // session alive forever.
+            if let Some(pid) = watch_alive(&track, &snap) {
+                alive = true;
+                // keep tracked set fresh
+                if let Ok(mut m) = state.running.lock() {
+                    if let Some(t) = m.get_mut(&id) {
+                        t.tracked_pids.insert(pid);
+                        t.game_seen = true;
+                        t.last_game_seen = Instant::now();
+                    }
                 }
             }
 
-            // Check if the tracked process is still alive
-            if !is_alive(track, &snapshot) {
-                // Process is dead - end session with grace period fallback
-                let mut should_end = true;
-
-                // Grace period: wait 60s and check if any new matching process appeared
-                if track.install_folder != "C:\\" {
-                    // Check for processes in the install folder
-                    let mut new_pid_found = false;
-                    for (pid, (_, name)) in &snapshot {
-                        if !track.baseline.contains(pid)
-                            && name.eq_ignore_ascii_case(&track.exe_name)
-                        {
-                            // Check if process is in install folder
-                            let exe_path = format!("{}\\{}", track.install_folder, track.exe_name);
-                            // Simple check - if process name matches, consider it attached
-                            new_pid_found = true;
-                            break;
-                        }
-                    }
-
-                    if new_pid_found {
-                        // A matching process was found - continue the session
-                        should_end = false;
-                    } else {
-                        // No matching process found yet - check grace period
-                        // If we've been tracking for less than 60s, keep waiting
-                        // If 60s have passed with no new process, end the session
-                        if track.last_heartbeat.elapsed() >= Duration::from_secs(60) {
-                            should_end = true;
-                        }
-                    }
-                }
-
-                if should_end {
-                    let seconds = end_session_inner(id.clone(), &app, state.clone());
-                    map.remove(&id);
-                    drop(map);
-                    continue;
+            let mut grace_expired = false;
+            if !alive && track.watch_process.is_some() && track.game_seen {
+                // The watched game process exited. Short grace so the launcher
+                // can restart it, then end even if the launcher stays open.
+                if track.last_game_seen.elapsed() >= Duration::from_secs(6) {
+                    verdict = Some("watch-exited");
                 } else {
-                    // Continue monitoring - don't end the session
-                    continue;
+                    alive = true;
+                }
+            } else if !alive {
+                // 2) Job Object
+                let job_active = track.job_handle.map(|j| job_active_processes(j)).unwrap_or(None);
+                #[cfg(windows)]
+                if let Some(n) = job_active {
+                    if n > 0 { alive = true; }
+                    else { verdict = Some("job-empty"); }
+                }
+                #[cfg(not(windows))]
+                let _ = job_active;
+                // If job says 0 but root tree / watch says alive, trust those (handled below)
+                if !alive && verdict.is_none() && track.job_handle.is_some() {
+                    // job query failed -> fall through to tree check
+                }
+
+                // 3) Root process tree
+                if !alive && root_tree_alive(&track, &snap) { alive = true; }
+
+                // 4) Fallback: folder / exe / watch re-attach within grace window
+                if !alive {
+                    if let Some(pid) = install_folder_process(&track, &snap) {
+                        alive = true;
+                        if let Ok(mut m) = state.running.lock() { if let Some(t) = m.get_mut(&id) { t.tracked_pids.insert(pid); t.last_heartbeat = Instant::now(); } }
+                        eprintln!("[session] fallback re-attach game={id} pid={pid} (folder={})", track.install_folder);
+                    } else if track.last_heartbeat.elapsed() >= Duration::from_secs(60) {
+                        grace_expired = true;
+                        verdict = Some(if track.watch_process.is_some() { "watch-gone+grace" } else if track.job_handle.is_some() { "job-empty+grace" } else { "tree-gone+grace" });
+                    } else {
+                        // Within 60s grace: keep session alive, do not end yet.
+                        alive = true;
+                    }
                 }
             }
 
+            if !alive || grace_expired {
+                let reason = verdict.unwrap_or("gone");
+                eprintln!("[session] ended game={id} reason={reason} elapsed={}s", session_db::elapsed_seconds(&track.started_at));
+                let _ = finish_and_emit(&app, &state, &id);
+                continue;
+            }
+
+            // Heartbeat + tick (~every 5s), using ORIGINAL start time
             if track.last_heartbeat.elapsed() >= Duration::from_secs(5) {
-                track.last_heartbeat = Instant::now();
-                let track = track.clone();
-                drop(map);
-                let conn = match db::lock_mutex(&state.db) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
-                let seconds = session_db::elapsed_seconds(&track.started_at);
-                if let Ok(_) = session_db::heartbeat(&conn, &track.session_id, seconds) {
-                    let _ = app.emit(
-                        "session-tick",
-                        SessionEvent {
-                            game_id: track.game_id,
-                            session_id: track.session_id,
-                            elapsed_seconds: seconds,
-                        },
-                    );
-                }
-                let map = state.running.lock().unwrap_or_default();
-                let t = map.get(&id).cloned();
-                drop(map);
-                let track = t?;
+                if let Ok(mut m) = state.running.lock() { if let Some(t) = m.get_mut(&id) { t.last_heartbeat = Instant::now(); } }
+                let secs = session_db::elapsed_seconds(&track.started_at);
+                if let Ok(conn) = db::lock_mutex(&state.db) { session_db::heartbeat(&conn, &track.session_id, secs); }
+                let _ = app.emit("session-tick", SessionEvent { game_id: track.game_id.clone(), session_id: track.session_id.clone(), elapsed_seconds: secs });
             }
         }
     });

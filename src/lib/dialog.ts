@@ -1,4 +1,4 @@
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 export async function pickExe(): Promise<string | null> {
   const result = await open({
@@ -23,6 +23,25 @@ export async function pickFolder(): Promise<string | null> {
     directory: true,
     multiple: false,
     title: "Choose a folder to scan",
+  });
+  return typeof result === "string" ? result : null;
+}
+
+export async function pickBackupSave(): Promise<string | null> {
+  const stamp = new Date().toISOString().slice(0, 10);
+  const result = await save({
+    title: "Save SMOZ Launcher backup",
+    defaultPath: `smoz-backup-${stamp}.json`,
+    filters: [{ name: "SMOZ Backup", extensions: ["json"] }],
+  });
+  return typeof result === "string" ? result : null;
+}
+
+export async function pickBackupFile(): Promise<string | null> {
+  const result = await open({
+    multiple: false,
+    title: "Choose a SMOZ Launcher backup",
+    filters: [{ name: "SMOZ Backup", extensions: ["json"] }],
   });
   return typeof result === "string" ? result : null;
 }

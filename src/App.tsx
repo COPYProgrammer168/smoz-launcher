@@ -1,24 +1,56 @@
-import { useState, useEffect } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 import AppShell from "./components/AppShell";
-const LibraryPage = () => <div>Library</div>;
+import LaunchOverlay from "./components/LaunchOverlay";
+import SplashScreen from "./components/SplashScreen";
+import LibraryPage from "./pages/LibraryPage";
+import CollectionsPage from "./pages/CollectionsPage";
+import GpuPage from "./pages/GpuPage";
+import SettingsPage from "./pages/SettingsPage";
+import DebugPage from "./pages/DebugPage";
+import type { ChromePhase } from "./lib/chrome";
+
+const StatsPage = lazy(() => import("./pages/StatsPage"));
 
 export default function App() {
-  const [preloading, setPreloading] = useState(true);
+  const [phase, setPhase] = useState<ChromePhase>("loading");
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setPreloading(false);
-    }, 2000);
-    return () => clearTimeout(timer);
-  }, []);
+    if (phase !== "exiting") return;
+    const timer = window.setTimeout(() => setPhase("done"), 440);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+
+  const handleExitStart = useCallback(() => setPhase("exiting"), []);
 
   return (
-    <Routes>
-      <Route element={<AppShell />}>
-        <Route index element={preloading ? <div>Loading...</div> : <Navigate to="/library" replace />} />
-        <Route path="/library" element={<LibraryPage />} />
+    <>
+      <Routes>
+        <Route element={<AppShell chrome={phase} />}>
+          <Route
+            index
+            element={phase === "loading" ? null : <Navigate to="/library" replace />}
+          />
+          <Route path="/library" element={<LibraryPage />} />
+          <Route
+            path="/stats"
+            element={
+              <Suspense fallback={<div className="font-hud text-[12px] uppercase tracking-[0.3em] text-hud-muted">Loading stats...</div>}>
+                <StatsPage />
+              </Suspense>
+            }
+          />
+          <Route path="/collections" element={<CollectionsPage />} />
+          <Route path="/gpu" element={<GpuPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/debug" element={<DebugPage />} />
+          <Route path="*" element={<Navigate to="/library" replace />} />
+        </Route>
       </Routes>
-    </Routes>
+      {phase !== "done" && (
+        <SplashScreen exiting={phase === "exiting"} onExitStart={handleExitStart} />
+      )}
+      <LaunchOverlay />
+    </>
   );
 }

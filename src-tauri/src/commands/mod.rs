@@ -1,8 +1,12 @@
 pub mod artwork;
 pub mod collections;
+pub mod discord;
+pub mod export_import;
 pub mod files;
 pub mod games;
+pub mod gpu;
 pub mod launch;
+pub mod metrics;
 pub mod sessions;
 pub mod stats;
 pub mod updater;

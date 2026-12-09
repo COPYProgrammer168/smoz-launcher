@@ -30,7 +30,7 @@ export default function CollectionsPage() {
   return (
     <section className="mx-auto flex min-h-full max-w-3xl flex-col justify-center py-6">
       <header>
-        <p className="font-hud text-[10px] uppercase tracking-[0.4em] text-[color:var(--accent-soft)]">
+        <p className="font-hud text-[12px] uppercase tracking-[0.4em] text-[color:var(--accent-soft)]">
           Collections
         </p>
         <h1 className="mt-2 font-display text-3xl tracking-[0.12em] text-white">My Collections</h1>
@@ -51,16 +51,16 @@ export default function CollectionsPage() {
               {collections.map((collection) => (
                 <GlassCard
                   key={collection.id}
-                  className="p-4 rounded-md border border-white/10 cursor-pointer hover:border-[color:var(--accent-soft)]/50 transition"
+                  className="p-4 rounded-[12px] border border-[color:var(--border-gold)] cursor-pointer hover:border-[color:var(--accent-soft)]/50 transition"
                   onClick={() => setSelectedCollection(collection)}
                 >
                   <div className="flex items-center gap-3">
                     <PlusIcon size={12} className="text-[color:var(--accent-soft)]" />
-                    <span className="font-hud text-[11px] uppercase tracking-[0.16em] text-white/80">
+                    <span className="font-hud text-[12px] uppercase tracking-[0.16em] text-white/80">
                       {collection.name}
                     </span>
                   </div>
-                  <p className="font-hud text-[10px] text-hud-muted/60">
+                  <p className="font-hud text-[12px] text-hud-muted/60">
                     {collection.name}
                   </p>
                 </GlassCard>

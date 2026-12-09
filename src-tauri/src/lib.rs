@@ -1,7 +1,7 @@
 mod commands;
 mod db;
-mod state;
-mod discord;
+pub mod metrics;
+pub mod state;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -14,7 +14,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::default().build())
-        .plugin(tauri_plugin_process::Builder::default().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -25,6 +25,7 @@ pub fn run() {
                 db: Mutex::new(connection),
                 running: Mutex::new(HashMap::new()),
             });
+            app.manage(metrics::MetricsService::new());
             commands::launch::start_monitor(app.handle().clone());
             Ok(())
         })
@@ -35,6 +36,14 @@ pub fn run() {
             commands::games::update_game,
             commands::games::set_game_favorite,
             commands::games::delete_game,
+            commands::games::open_game_location,
+            commands::gpu::list_gpus,
+            commands::gpu::get_gpu_preference,
+            commands::gpu::set_gpu_preference,
+            commands::gpu::clear_gpu_preference,
+            commands::gpu::get_gpu_preferences_bulk,
+            commands::gpu::set_gpu_preferences_bulk,
+            commands::gpu::open_windows_graphics_settings,
             commands::collections::list_collections,
             commands::collections::get_collection,
             commands::collections::create_collection,
@@ -54,6 +63,8 @@ pub fn run() {
             commands::files::import_image,
             commands::files::delete_image,
             commands::files::scan_folder,
+            commands::export_import::export_backup,
+            commands::export_import::import_backup,
             commands::launch::launch_game,
             commands::launch::active_sessions,
             commands::launch::end_active_session,
@@ -65,7 +76,17 @@ pub fn run() {
             commands::updater::download_and_install_update,
             commands::discord::discord_toggle_presence,
             commands::discord::discord_status,
+            commands::metrics::set_overlay_enabled,
+            commands::metrics::set_metrics_interval,
+            commands::metrics::get_metrics_status,
+            commands::metrics::get_latest_metrics,
+            commands::metrics::enable_fps_capture,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SMOZ Launcher");
+        .build(tauri::generate_context!())
+        .expect("error while building SMOZ Launcher")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                app_handle.state::<metrics::MetricsService>().shutdown();
+            }
+        });
 }
