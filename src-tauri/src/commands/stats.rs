@@ -6,8 +6,8 @@ use tauri::State;
 
 use crate::commands::games::COLUMNS as GAME_COLUMNS;
 use crate::commands::sessions::{map_session, COLUMNS as SESSION_COLUMNS};
-use crate::db::models::Session;
 use crate::db;
+use crate::db::models::Session;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,7 +114,10 @@ pub fn get_stats(range: String, state: State<'_, AppState>) -> Result<StatsSnaps
 
         hours[started.hour() as usize] += seconds;
 
-        if longest.map(|l| session.duration_seconds > l.duration_seconds).unwrap_or(true) {
+        if longest
+            .map(|l| session.duration_seconds > l.duration_seconds)
+            .unwrap_or(true)
+        {
             longest = Some(session);
         }
     }
@@ -133,7 +136,9 @@ pub fn get_stats(range: String, state: State<'_, AppState>) -> Result<StatsSnaps
         let today = Utc::now().date_naive();
         let mut filled: Vec<DayStat> = Vec::new();
         for offset in (0..days).rev() {
-            let date = (today - Duration::days(offset)).format("%Y-%m-%d").to_string();
+            let date = (today - Duration::days(offset))
+                .format("%Y-%m-%d")
+                .to_string();
             let existing = per_day.iter().find(|d| d.date == date);
             filled.push(DayStat {
                 date,
@@ -147,7 +152,10 @@ pub fn get_stats(range: String, state: State<'_, AppState>) -> Result<StatsSnaps
     let mut per_game: Vec<GameStat> = per_game
         .into_iter()
         .map(|(game_id, (seconds, sessions))| GameStat {
-            name: names.get(&game_id).cloned().unwrap_or_else(|| "Unknown".into()),
+            name: names
+                .get(&game_id)
+                .cloned()
+                .unwrap_or_else(|| "Unknown".into()),
             game_id,
             seconds,
             sessions,

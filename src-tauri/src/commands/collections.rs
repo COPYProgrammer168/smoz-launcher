@@ -1,10 +1,10 @@
 use rusqlite::{params, OptionalExtension, Row};
 use tauri::State;
 
-use crate::db::models::{Collection, CollectionInput, Game};
-use crate::db;
-use crate::state::AppState;
 use crate::commands::games::map_game;
+use crate::db;
+use crate::db::models::{Collection, CollectionInput, Game};
+use crate::state::AppState;
 
 const COLUMNS: &str = "id, name, description, created_at";
 
@@ -21,12 +21,15 @@ fn map_collection(row: &Row<'_>) -> rusqlite::Result<Collection> {
 pub fn list_collections(state: State<'_, AppState>) -> Result<Vec<Collection>, String> {
     let conn = db::lock_mutex(&state.db)?;
     let mut stmt = conn
-        .prepare(&format!("SELECT {COLUMNS} FROM collections ORDER BY created_at DESC"))
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM collections ORDER BY created_at DESC"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], map_collection)
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -170,7 +173,8 @@ pub fn games_in_collection(
     let rows = stmt
         .query_map(params![collection_id], map_game)
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -191,5 +195,6 @@ pub fn collections_for_game(
     let rows = stmt
         .query_map(params![game_id], map_collection)
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }

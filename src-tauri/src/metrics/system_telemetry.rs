@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
+};
 
 use crate::metrics::types::round1;
 use crate::state::TrackedGame;
@@ -18,10 +20,7 @@ pub struct SystemSample {
 
 /// Collects the full active process tree PIDs for a tracked game session
 /// (root PID, descendant PIDs, active tracked/watched PIDs excluding pre-launch baseline).
-pub fn collect_game_pids(
-    track: &TrackedGame,
-    snap: &HashMap<u32, (u32, String)>,
-) -> HashSet<u32> {
+pub fn collect_game_pids(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> HashSet<u32> {
     let mut pids = HashSet::new();
 
     if let Some(root) = track.root_pid {
@@ -123,6 +122,48 @@ pub fn snapshot_processes() -> HashMap<u32, (u32, String)> {
     HashMap::new()
 }
 
+/// Current effective clock, averaged across logical processors. This matches
+/// Task Manager's live MHz readout better than the nominal CPU frequency.
+#[cfg(windows)]
+fn current_cpu_clock_mhz() -> Option<u64> {
+    use windows::Win32::System::Power::{
+        CallNtPowerInformation, ProcessorInformation, PROCESSOR_POWER_INFORMATION,
+    };
+
+    let count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 256);
+    let mut info = vec![PROCESSOR_POWER_INFORMATION::default(); count];
+    let status = unsafe {
+        CallNtPowerInformation(
+            ProcessorInformation,
+            None,
+            0,
+            Some(info.as_mut_ptr() as *mut core::ffi::c_void),
+            (info.len() * std::mem::size_of::<PROCESSOR_POWER_INFORMATION>()) as u32,
+        )
+    };
+    if status.0 < 0 {
+        return None;
+    }
+    let freqs: Vec<u64> = info
+        .iter()
+        .map(|p| p.CurrentMhz as u64)
+        .filter(|&mhz| mhz > 0)
+        .collect();
+    if freqs.is_empty() {
+        None
+    } else {
+        Some(freqs.iter().sum::<u64>() / freqs.len() as u64)
+    }
+}
+
+#[cfg(not(windows))]
+fn current_cpu_clock_mhz() -> Option<u64> {
+    None
+}
+
 pub fn sample_battery() -> (Option<u8>, Option<bool>) {
     #[cfg(windows)]
     {
@@ -133,7 +174,10 @@ pub fn sample_battery() -> (Option<u8>, Option<bool>) {
             return (None, None);
         }
         // BatteryFlag 128 = No system battery; 255 = Unknown status
-        if status.BatteryFlag == 255 || (status.BatteryFlag & 128) != 0 || status.BatteryLifePercent == 255 {
+        if status.BatteryFlag == 255
+            || (status.BatteryFlag & 128) != 0
+            || status.BatteryLifePercent == 255
+        {
             return (None, None);
         }
         let percent = status.BatteryLifePercent.min(100);
@@ -191,7 +235,7 @@ impl SystemSampler {
         let cpu_total_percent = round1(sys.global_cpu_usage().clamp(0.0, 100.0));
 
         let cpu_count = sys.cpus().len().max(1) as f32;
-        let cpu_clock_mhz = {
+        let cpu_clock_mhz = current_cpu_clock_mhz().or_else(|| {
             let freqs: Vec<u64> = sys
                 .cpus()
                 .iter()
@@ -203,7 +247,7 @@ impl SystemSampler {
             } else {
                 Some(freqs.iter().sum::<u64>() / freqs.len() as u64)
             }
-        };
+        });
 
         let cpu_game_percent = if pid_list.is_empty() {
             None

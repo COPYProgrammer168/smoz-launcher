@@ -33,6 +33,12 @@ pub fn get_latest_metrics(metrics: State<'_, MetricsService>) -> Result<Option<M
 }
 
 #[tauri::command]
-pub fn enable_fps_capture() -> Result<EnableFpsCaptureResult, String> {
-    enable_fps_capture_uac()
+pub fn enable_fps_capture(
+    metrics: State<'_, MetricsService>,
+) -> Result<EnableFpsCaptureResult, String> {
+    let result = enable_fps_capture_uac()?;
+    if result.ok && result.requires_sign_out {
+        metrics.mark_setup_requested();
+    }
+    Ok(result)
 }

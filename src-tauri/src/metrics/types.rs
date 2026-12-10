@@ -64,6 +64,8 @@ pub struct MetricsStatus {
     pub fps_status_message: Option<String>,
     pub is_elevated: bool,
     pub in_perf_log_users: bool,
+    pub requires_sign_out: bool,
+    pub sampler_cpu_percent: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]

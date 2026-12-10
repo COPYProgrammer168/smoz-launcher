@@ -14,7 +14,11 @@ pub fn asset_dir(app: &AppHandle, kind: &str) -> Result<PathBuf, String> {
         .path()
         .app_data_dir()
         .map_err(|e| format!("Could not find the app data folder: {e}"))?;
-    let folder = if kind == "banner" { "banners" } else { "covers" };
+    let folder = if kind == "banner" {
+        "banners"
+    } else {
+        "covers"
+    };
     let dir = base.join(folder);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {folder}: {e}"))?;
     Ok(dir)
@@ -33,7 +37,12 @@ pub fn extension_for(path: &str) -> Option<&'static str> {
         .filter(|ext| *ext != "invalid")
 }
 
-pub fn save_image_bytes(app: &AppHandle, kind: &str, bytes: &[u8], extension: &str) -> Result<String, String> {
+pub fn save_image_bytes(
+    app: &AppHandle,
+    kind: &str,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<String, String> {
     let dir = asset_dir(app, kind)?;
     let extension = if ["png", "jpg", "webp"].contains(&extension) {
         extension
@@ -47,10 +56,9 @@ pub fn save_image_bytes(app: &AppHandle, kind: &str, bytes: &[u8], extension: &s
 
 #[tauri::command]
 pub fn import_image(app: AppHandle, source: String, kind: String) -> Result<String, String> {
-    let extension = extension_for(&source)
-        .ok_or_else(|| "Choose a PNG, JPG or WebP image.".to_string())?;
-    let bytes = std::fs::read(&source)
-        .map_err(|e| format!("Could not read that image: {e}"))?;
+    let extension =
+        extension_for(&source).ok_or_else(|| "Choose a PNG, JPG or WebP image.".to_string())?;
+    let bytes = std::fs::read(&source).map_err(|e| format!("Could not read that image: {e}"))?;
     save_image_bytes(&app, &kind, &bytes, extension)
 }
 
@@ -66,7 +74,10 @@ pub fn delete_image(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn scan_folder(folder: String, state: tauri::State<'_, crate::state::AppState>) -> Result<Vec<ScannedExe>, String> {
+pub fn scan_folder(
+    folder: String,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> Result<Vec<ScannedExe>, String> {
     let root = PathBuf::from(&folder);
     if !root.is_dir() {
         return Err("That folder does not exist anymore.".into());
@@ -97,12 +108,22 @@ pub fn scan_folder(folder: String, state: tauri::State<'_, crate::state::AppStat
                 let skip = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| matches!(n.to_ascii_lowercase().as_str(), "node_modules" | "__pycache__" | ".git"))
+                    .map(|n| {
+                        matches!(
+                            n.to_ascii_lowercase().as_str(),
+                            "node_modules" | "__pycache__" | ".git"
+                        )
+                    })
                     .unwrap_or(false);
                 if !skip {
                     stack.push((path, depth + 1));
                 }
-            } else if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")) == Some(true) {
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                == Some(true)
+            {
                 let path_string = path.to_string_lossy().into_owned();
                 if known.contains(&path_string) {
                     continue;
@@ -112,7 +133,10 @@ pub fn scan_folder(folder: String, state: tauri::State<'_, crate::state::AppStat
                     .and_then(|n| n.to_str())
                     .unwrap_or("Unknown")
                     .to_string();
-                found.push(ScannedExe { path: path_string, name });
+                found.push(ScannedExe {
+                    path: path_string,
+                    name,
+                });
             }
         }
     }

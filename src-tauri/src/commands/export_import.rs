@@ -47,15 +47,20 @@ struct BackupFile {
 fn collect_backup(conn: &Connection) -> Result<BackupFile, String> {
     let games = {
         let mut stmt = conn
-            .prepare(&format!("SELECT {GAME_COLUMNS} FROM games ORDER BY added_at"))
+            .prepare(&format!(
+                "SELECT {GAME_COLUMNS} FROM games ORDER BY added_at"
+            ))
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], map_game).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
 
     let collections = {
         let mut stmt = conn
-            .prepare("SELECT id, name, description, created_at FROM collections ORDER BY created_at")
+            .prepare(
+                "SELECT id, name, description, created_at FROM collections ORDER BY created_at",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -67,7 +72,8 @@ fn collect_backup(conn: &Connection) -> Result<BackupFile, String> {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
 
     let sessions = {
@@ -77,7 +83,8 @@ fn collect_backup(conn: &Connection) -> Result<BackupFile, String> {
             ))
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], map_session).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
 
     let links = {
@@ -93,7 +100,8 @@ fn collect_backup(conn: &Connection) -> Result<BackupFile, String> {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
 
     let mut images = Vec::new();
@@ -107,8 +115,8 @@ fn collect_backup(conn: &Connection) -> Result<BackupFile, String> {
             if !source.is_file() {
                 continue;
             }
-            let bytes = std::fs::read(source)
-                .map_err(|e| format!("Could not read artwork {path}: {e}"))?;
+            let bytes =
+                std::fs::read(source).map_err(|e| format!("Could not read artwork {path}: {e}"))?;
             let filename = source
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -136,7 +144,11 @@ fn collect_backup(conn: &Connection) -> Result<BackupFile, String> {
 }
 
 fn image_dir(data_dir: &Path, kind: &str) -> PathBuf {
-    data_dir.join(if kind == "banner" { "banners" } else { "covers" })
+    data_dir.join(if kind == "banner" {
+        "banners"
+    } else {
+        "covers"
+    })
 }
 
 fn safe_filename(name: &str) -> Result<String, String> {
@@ -404,11 +416,17 @@ mod tests {
 
         assert_eq!((games, collections, sessions, images), (1, 1, 1, 1));
         let count: i64 = restored
-            .query_row("SELECT COUNT(*) FROM game_collections", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM game_collections", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(count, 1);
         let restored_cover: String = restored
-            .query_row("SELECT cover_path FROM games WHERE id = 'game-1'", [], |row| row.get(0))
+            .query_row(
+                "SELECT cover_path FROM games WHERE id = 'game-1'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert!(restored_cover.starts_with(&restore_dir.to_string_lossy().to_string()));
         assert_eq!(std::fs::read(&restored_cover).unwrap(), b"image-bytes");

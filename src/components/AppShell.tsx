@@ -4,6 +4,7 @@ import Sidebar from "./Sidebar";
 import SpaceBackground from "./SpaceBackground";
 import Titlebar from "./Titlebar";
 import UpdateBanner from "./UpdateBanner";
+import OverlayCompatibilityHint from "./OverlayCompatibilityHint";
 import type { ChromePhase } from "../lib/chrome";
 
 export default function AppShell({ chrome }: { chrome: ChromePhase }) {
@@ -19,6 +20,7 @@ export default function AppShell({ chrome }: { chrome: ChromePhase }) {
       <SpaceBackground />
       <Titlebar phase={chrome} />
       <UpdateBanner />
+      <OverlayCompatibilityHint />
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {chrome !== "loading" && <Sidebar entering={chrome === "exiting"} />}
         <main

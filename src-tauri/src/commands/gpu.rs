@@ -1,4 +1,4 @@
-﻿use std::path::PathBuf;
+use std::path::PathBuf;
 
 use tauri::{AppHandle, Manager};
 
@@ -265,13 +265,15 @@ fn enumerate_gpus() -> Result<Vec<GpuAdapter>, String> {
         .map_err(|error| format!("Could not query DirectX adapters: {error}"))?;
 
     let mapped_luid = |preference| -> Option<windows::Win32::Foundation::LUID> {
-        let adapter = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, preference) }.ok()?;
+        let adapter =
+            unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, preference) }.ok()?;
         let desc = unsafe { adapter.GetDesc1() }.ok()?;
         Some(desc.AdapterLuid)
     };
     let high_luid = mapped_luid(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE);
     let power_luid = mapped_luid(DXGI_GPU_PREFERENCE_MINIMUM_POWER);
-    let same_luid = |a: &windows::Win32::Foundation::LUID, b: &Option<windows::Win32::Foundation::LUID>| {
+    let same_luid = |a: &windows::Win32::Foundation::LUID,
+                     b: &Option<windows::Win32::Foundation::LUID>| {
         b.map(|other| a.LowPart == other.LowPart && a.HighPart == other.HighPart)
             .unwrap_or(false)
     };
@@ -593,8 +595,14 @@ mod tests {
     fn parses_gpu_preference_values() {
         assert_eq!(parse_gpu_preference("GpuPreference=0;"), Some(0));
         assert_eq!(parse_gpu_preference("GpuPreference=1;"), Some(1));
-        assert_eq!(parse_gpu_preference("GpuPreference=2;SwapEffectUpgradeEnable=1;"), Some(2));
-        assert_eq!(parse_gpu_preference("SwapEffectUpgradeEnable=1;GpuPreference=2;"), Some(2));
+        assert_eq!(
+            parse_gpu_preference("GpuPreference=2;SwapEffectUpgradeEnable=1;"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_gpu_preference("SwapEffectUpgradeEnable=1;GpuPreference=2;"),
+            Some(2)
+        );
         assert_eq!(parse_gpu_preference("GpuPreference=9;"), None);
         assert_eq!(parse_gpu_preference("GpuPreference=x;"), None);
         assert_eq!(parse_gpu_preference("SwapEffectUpgradeEnable=1;"), None);
@@ -617,7 +625,10 @@ mod tests {
         );
         assert_eq!(merge_gpu_preference("", 2), "GpuPreference=2;");
         assert_eq!(
-            merge_gpu_preference("GpuPreference=0;GpuPreference=1;SwapEffectUpgradeEnable=1;", 2),
+            merge_gpu_preference(
+                "GpuPreference=0;GpuPreference=1;SwapEffectUpgradeEnable=1;",
+                2
+            ),
             "GpuPreference=2;SwapEffectUpgradeEnable=1;"
         );
     }
@@ -655,14 +666,19 @@ mod tests {
 
         let txt = dir.join("notes.txt");
         std::fs::write(&txt, b"x").unwrap();
-        assert!(normalize_exe_path(&txt.to_string_lossy()).unwrap_err().contains(".exe"));
+        assert!(normalize_exe_path(&txt.to_string_lossy())
+            .unwrap_err()
+            .contains(".exe"));
 
         let missing = dir.join("Missing.exe");
-        assert!(normalize_exe_path(&missing.to_string_lossy()).unwrap_err().contains("could not be found"));
+        assert!(normalize_exe_path(&missing.to_string_lossy())
+            .unwrap_err()
+            .contains("could not be found"));
 
-        assert!(normalize_exe_path("Game.exe").unwrap_err().contains("full path"));
+        assert!(normalize_exe_path("Game.exe")
+            .unwrap_err()
+            .contains("full path"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-

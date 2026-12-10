@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 pub mod metrics;
+pub mod overlay;
 pub mod state;
 
 use std::collections::HashMap;
@@ -15,6 +16,17 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::default().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        if let Some(service) = app.try_state::<overlay::OverlayService>() {
+                            service.handle_shortcut(app, shortcut);
+                        }
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -26,7 +38,10 @@ pub fn run() {
                 running: Mutex::new(HashMap::new()),
             });
             app.manage(metrics::MetricsService::new());
+            let overlay_settings = overlay::OverlayService::load_settings(app.handle());
+            app.manage(overlay::OverlayService::new(overlay_settings));
             commands::launch::start_monitor(app.handle().clone());
+            overlay::OverlayService::initialize(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -81,11 +96,17 @@ pub fn run() {
             commands::metrics::get_metrics_status,
             commands::metrics::get_latest_metrics,
             commands::metrics::enable_fps_capture,
+            overlay::get_overlay_status,
+            overlay::set_overlay_settings,
+            overlay::overlay_set_content_size,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SMOZ Launcher")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(overlay) = app_handle.try_state::<overlay::OverlayService>() {
+                    overlay.shutdown(app_handle);
+                }
                 app_handle.state::<metrics::MetricsService>().shutdown();
             }
         });

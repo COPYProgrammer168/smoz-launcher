@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension, Row};
 use tauri::State;
 
-use crate::db::models::{Session, SessionInput};
 use crate::db;
+use crate::db::models::{Session, SessionInput};
 use crate::state::AppState;
 
 pub(crate) const COLUMNS: &str =
@@ -22,7 +22,11 @@ pub(crate) fn map_session(row: &Row<'_>) -> rusqlite::Result<Session> {
 
 pub(crate) fn elapsed_seconds(started_at: &str) -> i64 {
     DateTime::parse_from_rfc3339(started_at)
-        .map(|start| (Utc::now() - start.with_timezone(&Utc)).num_seconds().max(0))
+        .map(|start| {
+            (Utc::now() - start.with_timezone(&Utc))
+                .num_seconds()
+                .max(0)
+        })
         .unwrap_or(0)
 }
 
@@ -72,7 +76,8 @@ pub fn list_sessions(
     let rows = stmt
         .query_map(params![game_id], map_session)
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

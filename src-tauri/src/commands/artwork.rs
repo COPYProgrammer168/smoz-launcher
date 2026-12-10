@@ -92,7 +92,9 @@ pub async fn artwork_for_game(id: i64, api_key: String) -> Result<ArtworkOptions
         &client,
         &api_key,
         "grids",
-        format!("https://www.steamgriddb.com/api/v2/grids/{id}?mimes=image/png,image/jpeg&types=static"),
+        format!(
+            "https://www.steamgriddb.com/api/v2/grids/{id}?mimes=image/png,image/jpeg&types=static"
+        ),
     )
     .await?;
     let banner = fetch_assets(
@@ -154,7 +156,12 @@ pub async fn download_artwork(
         .split('?')
         .next()
         .and_then(|part| part.rsplit('.').next())
-        .filter(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .filter(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
         .unwrap_or("png");
     let extension = if extension.eq_ignore_ascii_case("jpeg") {
         "jpg"

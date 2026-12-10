@@ -220,7 +220,10 @@ fn main() {
     if !sample_wall_ms.is_empty() {
         let avg_ms = sample_wall_ms.iter().sum::<f64>() / sample_wall_ms.len() as f64;
         let max_ms = sample_wall_ms.iter().copied().fold(0.0_f64, f64::max);
-        println!("[probe] sample wall time: avg={:.2}ms max={:.2}ms", avg_ms, max_ms);
+        println!(
+            "[probe] sample wall time: avg={:.2}ms max={:.2}ms",
+            avg_ms, max_ms
+        );
     }
 
     if let (Some(c0), Some(c1)) = (proc_cpu_start, current_process_cpu_time()) {

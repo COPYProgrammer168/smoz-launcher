@@ -404,7 +404,9 @@ pub fn enable_fps_capture_uac() -> Result<EnableFpsCaptureResult, String> {
     {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+        };
         use windows::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
@@ -420,14 +422,28 @@ pub fn enable_fps_capture_uac() -> Result<EnableFpsCaptureResult, String> {
         }
 
         let target_user = current_sam_user()?;
-        let escaped_user = target_user.replace('\'', "''");
-        // Resolve S-1-5-32-559 dynamically so this works on non-English Windows too.
-        let ps_script = format!(
-            "$g = ([System.Security.Principal.SecurityIdentifier]'S-1-5-32-559').Translate([System.Security.Principal.NTAccount]).Value.Split('\\')[-1]; \
-             Add-LocalGroupMember -Group $g -Member '{escaped_user}' -ErrorAction Stop"
+        // Locale-independent built-in group SID (S-1-5-32-559). The script is
+        // idempotent so pressing setup again after a failed sign-out still
+        // succeeds, and it is encoded to avoid command-line quoting issues.
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-559')
+$group = Get-LocalGroup -SID $sid
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$member = Get-LocalGroupMember -Group $group.Name | Where-Object { $_.SID.Value -eq $me.User.Value }
+if (-not $member) {
+    Add-LocalGroupMember -Group $group.Name -Member $me.Name -ErrorAction Stop
+}
+"#;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let encoded: String = STANDARD.encode(
+            ps_script
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect::<Vec<u8>>(),
         );
         let ps_args = format!(
-            "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{ps_script}\""
+            "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}"
         );
 
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
@@ -460,16 +476,25 @@ pub fn enable_fps_capture_uac() -> Result<EnableFpsCaptureResult, String> {
             return Err("Elevated setup process did not start.".into());
         }
 
-        let wait_res = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+        let wait_res = unsafe { WaitForSingleObject(info.hProcess, 120_000) };
+        let timed_out = wait_res != WAIT_OBJECT_0;
         let mut exit_code: u32 = 1;
         unsafe {
+            if timed_out {
+                let _ = TerminateProcess(info.hProcess, 1);
+                let _ = WaitForSingleObject(info.hProcess, 5_000);
+            }
             let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
             let _ = CloseHandle(info.hProcess);
         }
 
+        if timed_out {
+            return Err(
+                "FPS capture setup timed out. Approve the administrator prompt and try again."
+                    .into(),
+            );
+        }
         if wait_res != WAIT_OBJECT_0 || exit_code != 0 {
-            // Note: Add-LocalGroupMember exits non-zero if user is already a member (in SAM)
-            // waiting for sign-out. Check via net/Add-LocalGroupMember? Handle cleanly:
             return Err(format!(
                 "Adding '{target_user}' to Performance Log Users failed (exit code {exit_code}). \
                  If you were already added earlier, sign out of Windows and sign back in."
@@ -581,7 +606,8 @@ fn read_pipe_nonblocking<H: std::os::windows::io::AsRawHandle>(
 
     for _ in 0..16 {
         let mut avail: u32 = 0;
-        let peek_ok = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) }.is_ok();
+        let peek_ok =
+            unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) }.is_ok();
         if !peek_ok || avail == 0 {
             break;
         }
@@ -589,9 +615,15 @@ fn read_pipe_nonblocking<H: std::os::windows::io::AsRawHandle>(
         let start = out.len();
         out.resize(start + to_read, 0);
         let mut actual: u32 = 0;
-        let read_ok =
-            unsafe { ReadFile(handle, Some(&mut out[start..start + to_read]), Some(&mut actual), None) }
-                .is_ok();
+        let read_ok = unsafe {
+            ReadFile(
+                handle,
+                Some(&mut out[start..start + to_read]),
+                Some(&mut actual),
+                None,
+            )
+        }
+        .is_ok();
         out.truncate(start + actual as usize);
         if !read_ok || actual == 0 {
             break;
@@ -699,6 +731,8 @@ impl PresentMonRunner {
             "--no_console_stats",
             "--no_track_input",
             "--no_track_gpu",
+            "--no_track_display",
+            "--terminate_on_proc_exit",
             "--session_name",
             &runner.session_name,
             "--stop_existing_session",
@@ -802,9 +836,7 @@ impl PresentMonRunner {
         if let Ok(Some(exit)) = child.try_wait() {
             if !exit.success() && self.status == FpsCaptureStatus::Ok {
                 self.status = FpsCaptureStatus::Failed;
-                self.status_message = Some(format!(
-                    "PresentMon exited unexpectedly ({exit})."
-                ));
+                self.status_message = Some(format!("PresentMon exited unexpectedly ({exit})."));
             }
             self.child = None;
         }
@@ -865,7 +897,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_and_na_presentmon_rows() {
-        let header = parse_csv_header("Application,ProcessID,SwapChainAddress,Dropped,TimeInSeconds,msBetweenPresents").unwrap();
+        let header = parse_csv_header(
+            "Application,ProcessID,SwapChainAddress,Dropped,TimeInSeconds,msBetweenPresents",
+        )
+        .unwrap();
         assert!(parse_csv_row(&header, "").is_none());
         assert!(parse_csv_row(&header, "Game.exe,100,0x1,0,1.0,NA").is_none());
         assert!(parse_csv_row(&header, "Game.exe,100,0x1,0,1.0,0.0").is_none());
@@ -930,7 +965,10 @@ mod tests {
         assert_eq!(snap.fps_1_low, Some(100.0));
         assert_eq!(snap.fps_01_low, Some(100.0));
         assert_eq!(snap.frametimes_ms.len(), SPARKLINE_LEN);
-        assert!(snap.frametimes_ms.iter().all(|&ft| (ft - 10.0).abs() < 0.01));
+        assert!(snap
+            .frametimes_ms
+            .iter()
+            .all(|&ft| (ft - 10.0).abs() < 0.01));
 
         // Stale timeout sets current FPS to 0 while keeping rolling window
         let stale_snap = tracker.snapshot(base + Duration::from_secs(5));

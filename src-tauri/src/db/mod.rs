@@ -13,7 +13,8 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection, String> {
 }
 
 pub fn lock_mutex(conn: &Mutex<Connection>) -> Result<MutexGuard<'_, Connection>, String> {
-    conn.lock().map_err(|_| "database lock poisoned".to_string())
+    conn.lock()
+        .map_err(|_| "database lock poisoned".to_string())
 }
 
 pub fn now() -> String {
@@ -63,7 +64,11 @@ mod tests {
         .unwrap();
 
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sessions WHERE game_id = ?1", params!["game-1"], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE game_id = ?1",
+                params!["game-1"],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(count, 1);
     }

@@ -7,9 +7,11 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::sessions as session_db;
 use crate::metrics::gpu_telemetry::GpuSampler;
-use crate::metrics::presentmon::{check_fps_permissions, PresentMonRunner};
+use crate::metrics::presentmon::{
+    check_fps_permissions, resolve_presentmon_path, PresentMonRunner,
+};
 use crate::metrics::system_telemetry::{collect_game_pids, snapshot_processes, SystemSampler};
-use crate::metrics::types::{FpsCaptureStatus, Metrics, MetricsStatus};
+use crate::metrics::types::{round2, FpsCaptureStatus, Metrics, MetricsStatus};
 use crate::state::{AppState, TrackedGame};
 
 const DEFAULT_INTERVAL_MS: u64 = 1000;
@@ -29,6 +31,8 @@ pub struct MetricsService {
     interval_ms: Arc<AtomicU64>,
     latest: Arc<Mutex<Option<Metrics>>>,
     status_snapshot: Arc<Mutex<(FpsCaptureStatus, Option<String>)>>,
+    sampler_cpu: Arc<Mutex<Option<f32>>>,
+    setup_requested: AtomicBool,
     worker: Mutex<Option<WorkerHandle>>,
 }
 
@@ -40,26 +44,19 @@ impl Default for MetricsService {
 
 impl MetricsService {
     pub fn new() -> Self {
-        let perms = check_fps_permissions();
-        let initial_status = if perms.can_capture() {
-            (FpsCaptureStatus::Ok, None)
-        } else {
-            (
-                FpsCaptureStatus::NeedsSetup,
-                Some(
-                    "FPS capture requires Performance Log Users group membership or administrator rights."
-                        .into(),
-                ),
-            )
-        };
-
         Self {
             overlay_enabled: Arc::new(AtomicBool::new(false)),
             interval_ms: Arc::new(AtomicU64::new(DEFAULT_INTERVAL_MS)),
             latest: Arc::new(Mutex::new(None)),
-            status_snapshot: Arc::new(Mutex::new(initial_status)),
+            status_snapshot: Arc::new(Mutex::new(base_fps_status(false))),
+            sampler_cpu: Arc::new(Mutex::new(None)),
+            setup_requested: AtomicBool::new(false),
             worker: Mutex::new(None),
         }
+    }
+
+    pub fn mark_setup_requested(&self) {
+        self.setup_requested.store(true, Ordering::Relaxed);
     }
 
     pub fn set_overlay_enabled(&self, enabled: bool, app: &AppHandle) {
@@ -82,22 +79,15 @@ impl MetricsService {
         let overlay_enabled = self.overlay_enabled.load(Ordering::Relaxed);
         let interval_ms = self.interval_ms.load(Ordering::Relaxed);
         let perms = check_fps_permissions();
+        let setup_requested = self.setup_requested.load(Ordering::Relaxed);
 
         let (fps_status, fps_status_message) = if sampling_active {
             self.status_snapshot
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or((FpsCaptureStatus::Ok, None))
-        } else if perms.can_capture() {
-            (FpsCaptureStatus::Ok, None)
         } else {
-            (
-                FpsCaptureStatus::NeedsSetup,
-                Some(
-                    "FPS capture requires Performance Log Users group membership or administrator rights."
-                        .into(),
-                ),
-            )
+            base_fps_status(setup_requested)
         };
 
         MetricsStatus {
@@ -108,23 +98,30 @@ impl MetricsService {
             fps_status_message,
             is_elevated: perms.is_elevated,
             in_perf_log_users: perms.in_perf_log_users,
+            requires_sign_out: setup_requested && !perms.can_capture(),
+            sampler_cpu_percent: if sampling_active {
+                self.sampler_cpu.lock().ok().and_then(|g| *g)
+            } else {
+                None
+            },
         }
     }
 
-    /// Starts the single sampling thread iff a game session is active AND
-    /// the overlay is enabled; stops and joins it completely otherwise.
+    /// Starts the single sampling thread iff a game session is active, the
+    /// game process is running, AND the overlay is enabled; stops and joins it
+    /// completely otherwise.
     pub fn sync_lifecycle(&self, app: &AppHandle) {
         let overlay_on = self.overlay_enabled.load(Ordering::Relaxed);
-        let has_session = if overlay_on {
-            app.state::<AppState>()
-                .running
-                .lock()
-                .map(|m| !m.is_empty())
+        let should_run = if overlay_on {
+            pick_active_session(app, None)
+                .map(|track| {
+                    let snap = snapshot_processes();
+                    target_process_running(&track, &snap)
+                })
                 .unwrap_or(false)
         } else {
             false
         };
-        let should_run = overlay_on && has_session;
 
         let mut to_join: Option<WorkerHandle> = None;
 
@@ -147,6 +144,7 @@ impl MetricsService {
                 let interval_clone = Arc::clone(&self.interval_ms);
                 let latest_clone = Arc::clone(&self.latest);
                 let status_clone = Arc::clone(&self.status_snapshot);
+                let sampler_cpu_clone = Arc::clone(&self.sampler_cpu);
                 let app_clone = app.clone();
 
                 let join = std::thread::Builder::new()
@@ -159,6 +157,7 @@ impl MetricsService {
                             interval_clone,
                             latest_clone,
                             status_clone,
+                            sampler_cpu_clone,
                         );
                     })
                     .expect("failed to spawn metrics sampling thread");
@@ -192,6 +191,25 @@ impl Drop for MetricsService {
     }
 }
 
+fn base_fps_status(setup_requested: bool) -> (FpsCaptureStatus, Option<String>) {
+    let perms = check_fps_permissions();
+    if !perms.can_capture() {
+        let message = if setup_requested {
+            "Performance Log Users membership was granted. Sign out of Windows and sign back in to activate FPS capture."
+        } else {
+            "FPS capture requires Performance Log Users group membership or administrator rights."
+        };
+        return (FpsCaptureStatus::NeedsSetup, Some(message.into()));
+    }
+    if resolve_presentmon_path().is_none() {
+        return (
+            FpsCaptureStatus::Failed,
+            Some("PresentMon sidecar binary is missing from this installation.".into()),
+        );
+    }
+    (FpsCaptureStatus::Ok, None)
+}
+
 fn stop_and_join(handle: WorkerHandle) {
     let (lock, cvar) = &*handle.stop_signal;
     if let Ok(mut stopped) = lock.lock() {
@@ -201,10 +219,7 @@ fn stop_and_join(handle: WorkerHandle) {
     let _ = handle.join.join();
 }
 
-fn pick_active_session(
-    app: &AppHandle,
-    preferred_game_id: Option<&str>,
-) -> Option<TrackedGame> {
+fn pick_active_session(app: &AppHandle, preferred_game_id: Option<&str>) -> Option<TrackedGame> {
     let state = app.state::<AppState>();
     let running = state.running.lock().ok()?;
     if running.is_empty() {
@@ -231,6 +246,17 @@ fn target_process_name(track: &TrackedGame) -> String {
         .to_string()
 }
 
+fn target_process_running(
+    track: &TrackedGame,
+    snap: &std::collections::HashMap<u32, (u32, String)>,
+) -> bool {
+    let target = target_process_name(track);
+    !target.is_empty()
+        && snap
+            .values()
+            .any(|(_, name)| name.eq_ignore_ascii_case(&target))
+}
+
 fn run_sampling_loop(
     app: AppHandle,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -238,6 +264,7 @@ fn run_sampling_loop(
     interval_ms: Arc<AtomicU64>,
     latest_slot: Arc<Mutex<Option<Metrics>>>,
     status_slot: Arc<Mutex<(FpsCaptureStatus, Option<String>)>>,
+    sampler_cpu_slot: Arc<Mutex<Option<f32>>>,
 ) {
     let mut sys_sampler = SystemSampler::new();
     let mut gpu_sampler = GpuSampler::new();
@@ -249,6 +276,9 @@ fn run_sampling_loop(
     let mut last_sys = crate::metrics::system_telemetry::SystemSample::default();
     let mut last_gpu = crate::metrics::gpu_telemetry::GpuSample::default();
     let mut last_emitted: Option<Metrics> = None;
+    let mut target_missing_since: Option<Instant> = None;
+    let mut last_thread_cpu = thread_cpu_seconds();
+    let mut last_thread_at = Instant::now();
 
     let (stop_lock, cvar) = &*stop_signal;
 
@@ -276,6 +306,7 @@ fn run_sampling_loop(
             gpu_sampler.reset_active();
             last_sys_sample_at = None;
             cached_game_pids.clear();
+            target_missing_since = None;
         }
         if switched_game || switched_proc {
             if let Some(mut old) = presentmon.take() {
@@ -296,6 +327,14 @@ fn run_sampling_loop(
 
         if due_sys {
             let snap = snapshot_processes();
+            if target_process_running(&track, &snap) {
+                target_missing_since = None;
+            } else {
+                let missing_since = *target_missing_since.get_or_insert(now);
+                if now.saturating_duration_since(missing_since) >= Duration::from_secs(5) {
+                    break;
+                }
+            }
             cached_game_pids = collect_game_pids(&track, &snap);
             last_sys = sys_sampler.sample(&cached_game_pids);
             last_gpu = gpu_sampler.sample(&cached_game_pids);
@@ -361,6 +400,22 @@ fn run_sampling_loop(
             last_emitted = Some(metrics);
         }
 
+        let now_cpu = thread_cpu_seconds();
+        if let (Some(prev), Some(cur)) = (last_thread_cpu, now_cpu) {
+            let elapsed = now.saturating_duration_since(last_thread_at).as_secs_f64();
+            if elapsed >= 0.2 {
+                let cores = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1) as f64;
+                let pct = ((cur - prev).max(0.0) / elapsed / cores * 100.0) as f32;
+                if let Ok(mut slot) = sampler_cpu_slot.lock() {
+                    *slot = round2(pct.clamp(0.0, 100.0));
+                }
+            }
+        }
+        last_thread_cpu = now_cpu;
+        last_thread_at = Instant::now();
+
         let tick_ms = FPS_TICK_MS.min(sys_interval.as_millis() as u64);
         if let Ok(guard) = stop_lock.lock() {
             if *guard {
@@ -381,4 +436,35 @@ fn run_sampling_loop(
     if let Ok(mut slot) = latest_slot.lock() {
         *slot = None;
     }
+    if let Ok(mut slot) = sampler_cpu_slot.lock() {
+        *slot = None;
+    }
+}
+
+#[cfg(windows)]
+fn thread_cpu_seconds() -> Option<f64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+    }
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64;
+    Some((ticks(kernel) + ticks(user)) / 10_000_000.0)
+}
+
+#[cfg(not(windows))]
+fn thread_cpu_seconds() -> Option<f64> {
+    None
 }

@@ -107,7 +107,8 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
     };
 
     let pref_luid = |pref| -> Option<(i32, u32)> {
-        let adapter = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, pref) }.ok()?;
+        let adapter =
+            unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, pref) }.ok()?;
         let desc = unsafe { adapter.GetDesc1() }.ok()?;
         Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart))
     };
@@ -181,8 +182,8 @@ impl PdhMonitor {
     fn open() -> Option<Self> {
         use windows::core::PCWSTR;
         use windows::Win32::System::Performance::{
-            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
-            PDH_HCOUNTER, PDH_HQUERY,
+            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW, PDH_HCOUNTER,
+            PDH_HQUERY,
         };
 
         let mut query = PDH_HQUERY::default();
@@ -328,7 +329,10 @@ impl PdhMonitor {
         let collapse_engines = |map: HashMap<(i32, u32), HashMap<String, f64>>| {
             map.into_iter()
                 .map(|(luid, by_type)| {
-                    let max_val = by_type.into_values().fold(0.0_f64, f64::max).clamp(0.0, 100.0);
+                    let max_val = by_type
+                        .into_values()
+                        .fold(0.0_f64, f64::max)
+                        .clamp(0.0, 100.0);
                     (luid, max_val)
                 })
                 .collect()

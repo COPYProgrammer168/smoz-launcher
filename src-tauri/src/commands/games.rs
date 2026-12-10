@@ -1,11 +1,11 @@
-﻿use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use tauri::{AppHandle, State};
 
 #[cfg(target_os = "windows")]
 use std::process::Command;
 
-use crate::db::models::{Game, GameInput};
 use crate::db;
+use crate::db::models::{Game, GameInput};
 use crate::state::AppState;
 
 pub(crate) const COLUMNS: &str =
@@ -37,17 +37,24 @@ pub(crate) fn derive_install_folder(exe_path: &str) -> &str {
 
 pub(crate) fn normalize_watch(name: &str) -> String {
     let n = name.trim().to_ascii_lowercase();
-    if n.is_empty() || n == "\"\"" { String::new() } else { n }
+    if n.is_empty() || n == "\"\"" {
+        String::new()
+    } else {
+        n
+    }
 }
 
 #[tauri::command]
 pub fn list_games(state: State<'_, AppState>) -> Result<Vec<Game>, String> {
     let conn = db::lock_mutex(&state.db)?;
     let mut stmt = conn
-        .prepare(&format!("SELECT {COLUMNS} FROM games ORDER BY added_at DESC"))
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM games ORDER BY added_at DESC"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], map_game).map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -63,7 +70,11 @@ pub fn get_game(id: String, state: State<'_, AppState>) -> Result<Option<Game>, 
 }
 
 #[tauri::command]
-pub fn create_game(input: GameInput, app: AppHandle, state: State<'_, AppState>) -> Result<Game, String> {
+pub fn create_game(
+    input: GameInput,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Game, String> {
     let name = input.name.trim().to_string();
     let exe_path = input.exe_path.trim().to_string();
     if name.is_empty() {
@@ -73,8 +84,19 @@ pub fn create_game(input: GameInput, app: AppHandle, state: State<'_, AppState>)
         return Err("Choose an executable file.".into());
     }
 
-    let watch_process = input.watch_process.as_deref().map(|s| normalize_watch(s)).filter(|s| !s.is_empty());
-    let install_folder = input.install_folder.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| derive_install_folder(&exe_path).to_string()).clone();
+    let watch_process = input
+        .watch_process
+        .as_deref()
+        .map(|s| normalize_watch(s))
+        .filter(|s| !s.is_empty());
+    let install_folder = input
+        .install_folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_install_folder(&exe_path).to_string())
+        .clone();
 
     let game = Game {
         id: db::new_id(),
@@ -146,8 +168,19 @@ pub fn update_game(
         .map_err(|e| e.to_string())?;
     let existing = existing.ok_or_else(|| "That game no longer exists.".to_string())?;
 
-    let watch_process = input.watch_process.as_deref().map(|s| normalize_watch(s)).filter(|s| !s.is_empty());
-    let install_folder = input.install_folder.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| derive_install_folder(&exe_path).to_string()).clone();
+    let watch_process = input
+        .watch_process
+        .as_deref()
+        .map(|s| normalize_watch(s))
+        .filter(|s| !s.is_empty());
+    let install_folder = input
+        .install_folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_install_folder(&exe_path).to_string())
+        .clone();
 
     let game = Game {
         id: id.clone(),
@@ -247,7 +280,9 @@ pub fn open_game_location(id: String, state: State<'_, AppState>) -> Result<(), 
 
     let exe = std::path::Path::new(&exe_path);
     let folder = if install_folder.trim().is_empty() {
-        exe.parent().map(|path| path.to_path_buf()).unwrap_or_default()
+        exe.parent()
+            .map(|path| path.to_path_buf())
+            .unwrap_or_default()
     } else {
         std::path::PathBuf::from(install_folder.trim())
     };
@@ -275,4 +310,3 @@ pub fn open_game_location(id: String, state: State<'_, AppState>) -> Result<(), 
 
     Ok(())
 }
-
