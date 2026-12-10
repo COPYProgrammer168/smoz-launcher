@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { Maximize2, Minimize2, Minus, X } from "lucide-react";
 import { cn } from "../lib/cn";
+import { version as fallbackVersion } from "../../package.json";
 import { isDesktop, windowControls } from "../lib/window";
 import LogoMark from "./LogoMark";
 import { usePlaying } from "./PlayingProvider";
@@ -36,6 +38,7 @@ function Control({ label, onClick, danger = false, children }: ControlProps) {
 
 export default function Titlebar({ phase }: { phase: ChromePhase }) {
   const [maximized, setMaximized] = useState(false);
+  const [version, setVersion] = useState(fallbackVersion);
   const playing = usePlaying();
   const preloading = phase === "loading";
 
@@ -50,6 +53,18 @@ export default function Titlebar({ phase }: { phase: ChromePhase }) {
         unlisten = off;
       });
     return () => unlisten?.();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getVersion()
+      .then((value) => {
+        if (!cancelled) setVersion(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   return (
@@ -94,7 +109,7 @@ export default function Titlebar({ phase }: { phase: ChromePhase }) {
               <span className="status-pulse h-1.5 w-1.5 rounded-full border-2 border-[color:var(--accent-soft)] bg-panel/50" />
               <span className="text-hud-muted">System online</span>
               <span className="text-white/15">/</span>
-              <span className="text-hud-muted">v0.1.1</span>
+              <span className="text-hud-muted">v{version}</span>
             </>
           )}
         </div>

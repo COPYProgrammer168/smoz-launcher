@@ -1,6 +1,9 @@
-﻿import { NavLink } from "react-router-dom";
+﻿import { useEffect, useState } from "react";
+import { NavLink } from "react-router-dom";
+import { getVersion } from "@tauri-apps/api/app";
 import { BarChart3, Cpu, Layers, Library, Settings } from "lucide-react";
 import { cn } from "../lib/cn";
+import { version as fallbackVersion } from "../../package.json";
 
 const links = [
   { to: "/library", label: "Library", icon: Library },
@@ -11,6 +14,20 @@ const links = [
 ];
 
 export default function Sidebar({ entering = false }: { entering?: boolean }) {
+  const [version, setVersion] = useState(fallbackVersion);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getVersion()
+      .then((value) => {
+        if (!cancelled) setVersion(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   return (
     <nav
       className={cn(
@@ -50,7 +67,7 @@ export default function Sidebar({ entering = false }: { entering?: boolean }) {
           className="sidebar-item font-hud text-[12px] uppercase tracking-[0.24em] text-hud-muted/60"
           style={entering ? { animationDelay: "420ms" } : undefined}
         >
-          v0.1.1
+          v{version}
         </p>
       </div>
     </nav>
