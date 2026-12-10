@@ -1,6 +1,6 @@
 [package]
 name = "smoz-launcher"
-version = "0.1.3"
+version = "0.1.4"
 description = "SMOZ Launcher"
 authors = ["SMOZ"]
 edition = "2021"

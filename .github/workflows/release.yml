@@ -46,7 +46,8 @@ jobs:
           releaseBody: "Download the installer below. SMOZ Launcher updates itself from this release."
           releaseDraft: true
           prerelease: false
-          args: --bundles nsis
+          updaterJsonPreferNsis: true
+          args: --bundles nsis,msi
 
       - name: Publish release
         env:
