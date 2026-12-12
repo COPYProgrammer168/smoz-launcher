@@ -1,6 +1,6 @@
 [package]
 name = "smoz-launcher"
-version = "0.1.9"
+version = "0.2.0"
 description = "SMOZ Launcher"
 authors = ["SMOZ"]
 edition = "2021"
@@ -26,11 +26,13 @@ tauri-plugin-store = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 windows-core = "0.61"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 nvml-wrapper = "0.13"
+discord-rich-presence = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

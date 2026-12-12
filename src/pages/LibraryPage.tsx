@@ -1,4 +1,5 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Dices, Film, FolderSearch, Plus, Search, Star } from "lucide-react";
 import GameCard from "../components/GameCard";
@@ -156,6 +157,9 @@ export default function LibraryPage() {
 
     try {
       await db.launchGame(game.id);
+      void invoke("discord_set_game", { name: game.name }).catch((error) => {
+        console.error("[discord-rpc] failed to set game presence", error);
+      });
       setSelectedId(game.id);
       const active = await db.activeSessions();
       if (active.includes(game.id)) markStarted();

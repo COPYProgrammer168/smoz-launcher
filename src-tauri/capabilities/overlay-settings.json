@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay-settings",
+  "description": "Permissions for the interactive in-game settings panel",
+  "windows": ["overlay-settings"],
+  "permissions": ["core:default"]
+}

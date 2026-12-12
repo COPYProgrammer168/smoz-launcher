@@ -58,7 +58,7 @@ const OVERLAY_ANCHORS: Array<{ value: OverlayAnchor; label: string; position: st
   { value: "bottom_right", label: "Bottom right", position: "items-end justify-end" },
 ];
 
-function OffsetInput({
+function OffsetSlider({
   label,
   value,
   onChange,
@@ -69,32 +69,28 @@ function OffsetInput({
   onChange: (value: number) => void;
   disabled?: boolean;
 }) {
-  const [text, setText] = useState(String(value));
-  useEffect(() => {
-    setText(String(value));
-  }, [value]);
   return (
-    <label className="block">
-      <span className="mb-1 block font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
-        {label}
+    <label className="block min-w-[180px] flex-1">
+      <span className="mb-1.5 flex items-center justify-between font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+        <span>{label}</span>
+        <span className="text-white/80">{value > 0 ? "+" : ""}{value} px</span>
       </span>
-      <TextInput
-        type="number"
-        step={1}
+      <input
+        type="range"
         min={-4000}
         max={4000}
-        value={text}
+        step={1}
+        value={value}
         disabled={disabled}
-        onChange={(event) => {
-          const raw = event.target.value;
-          setText(raw);
-          if (raw.trim() === "" || raw === "-") return;
-          const parsed = Number(raw);
-          if (Number.isFinite(parsed)) onChange(Math.max(-4000, Math.min(4000, Math.trunc(parsed))));
-        }}
-        onBlur={() => setText(String(value))}
-        className="font-mono text-[13px]"
+        aria-label={label}
+        onChange={(event) => onChange(Number(event.target.value))}
+        className="h-2 w-full cursor-pointer appearance-none rounded-full bg-white/10 accent-[color:var(--accent-soft)]"
       />
+      <span className="mt-1 flex justify-between text-[10px] text-hud-muted">
+        <span>-4000 px</span>
+        <span>0</span>
+        <span>+4000 px</span>
+      </span>
     </label>
   );
 }
@@ -1108,14 +1104,14 @@ export default function SettingsPage() {
                         </span>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <OffsetInput
+                    <div className="grid min-w-[280px] flex-1 grid-cols-1 gap-3 sm:grid-cols-2">
+                      <OffsetSlider
                         label="Offset X"
                         value={overlayForm.offsetX}
                         onChange={(offsetX) => changeOverlay({ offsetX })}
                         disabled={overlayBusy}
                       />
-                      <OffsetInput
+                      <OffsetSlider
                         label="Offset Y"
                         value={overlayForm.offsetY}
                         onChange={(offsetY) => changeOverlay({ offsetY })}

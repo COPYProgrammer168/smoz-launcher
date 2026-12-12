@@ -28,11 +28,14 @@ export interface OverlaySettings {
   alwaysAnimate: boolean;
   lowImpact: boolean;
   scale: number;
+  scaleBox?: boolean;
+  settingsVersion?: number;
 }
 
 export interface OverlayStatus {
   settings: OverlaySettings;
   visible: boolean;
+  settingsPanelOpen: boolean;
   gameRunning: boolean;
   gameWindowFound: boolean;
   exclusiveFullscreen: boolean;

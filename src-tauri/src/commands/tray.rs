@@ -6,6 +6,20 @@ use tauri::{
 
 use crate::clips::{ClipBufferService, ClipSettings};
 
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.unminimize() {
+            eprintln!("[window] failed to unminimize: {error}");
+        }
+        if let Err(error) = window.show() {
+            eprintln!("[window] failed to show: {error}");
+        }
+        if let Err(error) = window.set_focus() {
+            eprintln!("[window] failed to focus: {error}");
+        }
+    }
+}
+
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let settings = ClipSettings::load(app);
     let save_1 = CheckMenuItem::with_id(
@@ -59,10 +73,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(move |app, event| {
             let id = event.id().as_ref();
             if id == "show" {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                show_main_window(app);
                 return;
             }
             if id == "exit" {

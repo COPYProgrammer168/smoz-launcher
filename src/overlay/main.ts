@@ -4,6 +4,16 @@ import "@fontsource/rajdhani/latin-500.css";
 import "@fontsource/rajdhani/latin-600.css";
 import "@fontsource/orbitron/latin-600.css";
 import "./overlay.css";
+import {
+  clipOutsideFrame,
+  createThunderBolt,
+  drawThunderBolts,
+  roundedRectPath,
+  thunderSpawnInterval,
+  type ThunderBolt,
+  type ThunderRect as Rect,
+  type ThunderSpeed,
+} from "./thunder";
 
 type Metrics = {
   fpsStatus?: string;
@@ -16,7 +26,6 @@ type Metrics = {
 };
 
 type ThunderStyle = "thunder_loop" | "neon_pulse" | "gradient_flow" | "off";
-type ThunderSpeed = "slow" | "normal" | "fast";
 
 type OverlayVisualSettings = {
   thunderStyle?: ThunderStyle;
@@ -29,9 +38,14 @@ type OverlayVisualSettings = {
 };
 
 type OverlayStatus = {
-  settings?: OverlayVisualSettings;
+  settings: OverlayVisualSettings;
   visible: boolean;
   gameRunning: boolean;
+};
+
+type RecordingStatusPayload = {
+  active: boolean;
+  startedAt: string | null;
 };
 
 const FX_MARGIN = 36;
@@ -110,20 +124,7 @@ function setRecording(active: boolean, startedAt?: string | null) {
   }
 }
 
-type RecordingStatusPayload = {
-  active: boolean;
-  startedAt: string | null;
-};
-
-type Point = { x: number; y: number };
-type Bolt = {
-  points: Point[];
-  branches: Point[][];
-  fade: number;
-  skip: number;
-};
-
-let bolts: Bolt[] = [];
+let bolts: ThunderBolt[] = [];
 let nextSpawnAt = 0;
 let loopTimer: number | undefined;
 
@@ -394,8 +395,6 @@ function resizeCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-type Rect = { x: number; y: number; w: number; h: number };
-
 function overlayRect(): Rect {
   const { width, height } = cssSize();
   return {
@@ -406,27 +405,6 @@ function overlayRect(): Rect {
   };
 }
 
-function roundedRectPath(
-  context: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  radius: number,
-) {
-  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
-  context.moveTo(x + r, y);
-  context.lineTo(x + w - r, y);
-  context.arcTo(x + w, y, x + w, y + r, r);
-  context.lineTo(x + w, y + h - r);
-  context.arcTo(x + w, y + h, x + w - r, y + h, r);
-  context.lineTo(x + r, y + h);
-  context.arcTo(x, y + h, x, y + h - r, r);
-  context.lineTo(x, y + r);
-  context.arcTo(x, y, x + r, y, r);
-  context.closePath();
-}
-
 /**
  * Clip to the full canvas MINUS the overlay's rounded rectangle (even-odd),
  * so no effect can ever be drawn over the numbers or labels.
@@ -434,10 +412,7 @@ function roundedRectPath(
 function clipOutsideOverlay(rect: Rect) {
   if (!ctx) return;
   const { width, height } = cssSize();
-  ctx.beginPath();
-  ctx.rect(0, 0, width, height);
-  roundedRectPath(ctx, rect.x, rect.y, rect.w, rect.h, CORNER_RADIUS);
-  ctx.clip("evenodd");
+  clipOutsideFrame(ctx, rect, width, height, CORNER_RADIUS);
 }
 
 // ---------------------------------------------------------------------------
@@ -445,121 +420,16 @@ function clipOutsideOverlay(rect: Rect) {
 // ---------------------------------------------------------------------------
 
 function spawnInterval() {
-  const seconds =
-    visual.thunderSpeed === "slow" ? 5 : visual.thunderSpeed === "fast" ? 1.5 : 3;
-  return seconds * 70 + Math.random() * seconds * 90;
-}
-
-/** Midpoint-displacement jagged line between two points. */
-function jaggedLine(a: Point, b: Point, amplitude: number, depth: number): Point[] {
-  let points: Point[] = [a, b];
-  let amp = amplitude;
-  for (let d = 0; d < depth; d += 1) {
-    const next: Point[] = [points[0]];
-    for (let i = 0; i < points.length - 1; i += 1) {
-      const p = points[i];
-      const q = points[i + 1];
-      const dx = q.x - p.x;
-      const dy = q.y - p.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const offset = (Math.random() * 2 - 1) * amp;
-      next.push({ x: (p.x + q.x) / 2 + nx * offset, y: (p.y + q.y) / 2 + ny * offset });
-      next.push(q);
-    }
-    points = next;
-    amp *= 0.5;
-  }
-  return points;
+  return thunderSpawnInterval(visual.thunderSpeed);
 }
 
 function spawnBolt() {
-  const rect = overlayRect();
-  if (rect.w <= 0 || rect.h <= 0) return;
-
-  const edge = Math.floor(Math.random() * 4); // 0 top, 1 right, 2 bottom, 3 left
-  const fraction = 0.35 + Math.random() * 0.4; // 35..75% of the edge
-  const start = Math.random() * (1 - fraction);
-  const end = start + fraction;
-
-  let a: Point;
-  let b: Point;
-  let normal: Point;
-  if (edge === 0) {
-    const y = rect.y - 3;
-    a = { x: rect.x + rect.w * start, y };
-    b = { x: rect.x + rect.w * end, y };
-    normal = { x: 0, y: -1 };
-  } else if (edge === 1) {
-    const x = rect.x + rect.w + 3;
-    a = { x, y: rect.y + rect.h * start };
-    b = { x, y: rect.y + rect.h * end };
-    normal = { x: 1, y: 0 };
-  } else if (edge === 2) {
-    const y = rect.y + rect.h + 3;
-    a = { x: rect.x + rect.w * start, y };
-    b = { x: rect.x + rect.w * end, y };
-    normal = { x: 0, y: 1 };
-  } else {
-    const x = rect.x - 3;
-    a = { x, y: rect.y + rect.h * start };
-    b = { x, y: rect.y + rect.h * end };
-    normal = { x: -1, y: 0 };
-  }
-
-  const points = jaggedLine(a, b, 15, 5);
-  const branches: Point[][] = [];
-  const branchCount = Math.random() < 0.5 ? 1 : 2;
-  for (let i = 0; i < branchCount; i += 1) {
-    const anchor = points[2 + Math.floor(Math.random() * Math.max(1, points.length - 4))];
-    const distance = 16 + Math.random() * 28; // 16..44px outward
-    const jitter = (Math.random() * 2 - 1) * 10;
-    const parallel = { x: -normal.y, y: normal.x };
-    const tip: Point = {
-      x: anchor.x + normal.x * distance + parallel.x * jitter,
-      y: anchor.y + normal.y * distance + parallel.y * jitter,
-    };
-    branches.push(jaggedLine(anchor, tip, 6, 3));
-  }
-
-  // Random skipped frame at the start for flicker.
-  bolts.push({ points, branches, fade: 1, skip: Math.random() < 0.5 ? 1 : 0 });
-}
-
-function strokePolyline(points: Point[]) {
-  if (!ctx || points.length < 2) return;
-  ctx.beginPath();
-  ctx.moveTo(points[0].x, points[0].y);
-  for (let i = 1; i < points.length; i += 1) {
-    ctx.lineTo(points[i].x, points[i].y);
-  }
-  ctx.stroke();
+  const bolt = createThunderBolt(overlayRect());
+  if (bolt) bolts.push(bolt);
 }
 
 function drawBolts() {
-  if (!ctx) return;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  // Three strokes per bolt, no shadowBlur: wide amber halo, gold body, white core.
-  const strokes: Array<[number, string]> = [
-    [12, "rgba(255,170,40,0.2)"],
-    [5, "rgba(255,212,121,0.55)"],
-    [2, "rgba(255,255,255,1)"],
-  ];
-  for (const bolt of bolts) {
-    if (bolt.skip > 0 || bolt.fade <= 0) continue;
-    ctx.globalAlpha = Math.max(0, Math.min(1, bolt.fade));
-    for (const [width, color] of strokes) {
-      ctx.lineWidth = width;
-      ctx.strokeStyle = color;
-      strokePolyline(bolt.points);
-      for (const branch of bolt.branches) {
-        strokePolyline(branch);
-      }
-    }
-  }
-  ctx.globalAlpha = 1;
+  if (ctx) drawThunderBolts(ctx, bolts);
 }
 
 // ---------------------------------------------------------------------------

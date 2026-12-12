@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod discord_rpc;
 pub mod clips;
 pub mod metrics;
 pub mod overlay;
@@ -14,6 +15,9 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            commands::tray::show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::default().build())
@@ -86,6 +90,8 @@ pub fn run() {
                 });
             }
 
+            discord_rpc::start();
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -143,6 +149,8 @@ pub fn run() {
             commands::updater::download_and_install_update,
             commands::discord::discord_toggle_presence,
             commands::discord::discord_status,
+            commands::discord::discord_set_game,
+            commands::discord::discord_set_idle,
             commands::metrics::set_overlay_enabled,
             commands::metrics::set_metrics_interval,
             commands::metrics::get_metrics_status,
@@ -178,6 +186,7 @@ pub fn run() {
             overlay::get_overlay_status,
             overlay::set_overlay_settings,
             overlay::overlay_set_content_size,
+            overlay::set_overlay_settings_panel_open,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SMOZ Launcher")

@@ -6,6 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { db, type SessionEvent } from "../lib/db";
 
@@ -95,6 +96,9 @@ export function PlayingProvider({ children }: { children: ReactNode }) {
 
         const offEnded = await listen<SessionEvent>("session-ended", () => {
           setState({ isPlaying: false, gameId: null, gameName: null, elapsedSeconds: 0 });
+          void invoke("discord_set_idle").catch((error) => {
+            console.error("[discord-rpc] failed to set idle presence", error);
+          });
         });
         if (disposed) {
           offEnded();

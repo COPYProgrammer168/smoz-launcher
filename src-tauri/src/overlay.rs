@@ -14,9 +14,14 @@ use crate::state::{AppState, TrackedGame};
 const STORE_FILE: &str = "overlay-settings.json";
 const STORE_KEY: &str = "overlay";
 const WINDOW_LABEL: &str = "overlay";
+const SETTINGS_WINDOW_LABEL: &str = "overlay-settings";
 const EVENT_TOAST: &str = "overlay-toast";
 const EVENT_STATUS: &str = "overlay-status";
 const EVENT_SETTINGS: &str = "overlay-settings";
+const EVENT_PANEL: &str = "overlay-settings-panel";
+const PANEL_HOTKEY: &str = "Alt+Z";
+const SETTINGS_PANEL_WIDTH: f64 = 380.0;
+const SETTINGS_PANEL_HEIGHT: f64 = 720.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +207,18 @@ impl OverlaySettings {
                     "The layout hotkey must be different from the show/hide hotkey.".into(),
                 );
             }
+            let panel = parse_hotkey(PANEL_HOTKEY, "Settings panel hotkey")?;
+            if layout.matches(panel.mods, panel.key) {
+                return Err(format!(
+                    "The layout hotkey cannot use {PANEL_HOTKEY}; it is reserved for in-game settings."
+                ));
+            }
+        }
+        let panel = parse_hotkey(PANEL_HOTKEY, "Settings panel hotkey")?;
+        if main.matches(panel.mods, panel.key) {
+            return Err(format!(
+                "The show/hide hotkey cannot use {PANEL_HOTKEY}; it is reserved for in-game settings."
+            ));
         }
         Ok(settings)
     }
@@ -222,6 +239,7 @@ fn parse_hotkey(value: &str, label: &str) -> Result<Shortcut, String> {
 pub struct OverlayStatus {
     pub settings: OverlaySettings,
     pub visible: bool,
+    pub settings_panel_open: bool,
     pub game_running: bool,
     pub game_window_found: bool,
     pub exclusive_fullscreen: bool,
@@ -234,6 +252,8 @@ pub struct OverlayStatus {
 pub struct OverlayService {
     settings: Mutex<OverlaySettings>,
     desired_visible: AtomicBool,
+    settings_panel_open: AtomicBool,
+    settings_panel_toggle_pending: AtomicBool,
     hide_at: Mutex<Option<Instant>>,
     content_size: Mutex<(f64, f64)>,
     hotkey_error: Mutex<Option<String>>,
@@ -248,6 +268,8 @@ impl OverlayService {
         Self {
             settings: Mutex::new(settings),
             desired_visible: AtomicBool::new(false),
+            settings_panel_open: AtomicBool::new(false),
+            settings_panel_toggle_pending: AtomicBool::new(false),
             hide_at: Mutex::new(None),
             content_size: Mutex::new((280.0, 96.0)),
             hotkey_error: Mutex::new(None),
@@ -311,7 +333,8 @@ impl OverlayService {
         }
     }
 
-    pub fn session_started(&self, app: &AppHandle) {        let settings = self.settings();
+    pub fn session_started(&self, app: &AppHandle) {
+        let settings = self.settings();
         if settings.enabled && settings.auto_show {
             self.desired_visible.store(true, Ordering::Relaxed);
             self.clear_hide_deadline();
@@ -320,13 +343,28 @@ impl OverlayService {
         self.publish_status(app);
     }
 
-    pub fn session_finished(&self, app: &AppHandle) {        self.desired_visible.store(false, Ordering::Relaxed);
+    pub fn session_finished(&self, app: &AppHandle) {
+        if self.settings_panel_open.load(Ordering::Relaxed) {
+            if let Err(error) = self.set_settings_panel_open(app, false) {
+                eprintln!("[overlay] could not close settings panel: {error}");
+            }
+        }
+        self.desired_visible.store(false, Ordering::Relaxed);
         self.clear_hide_deadline();
         self.refresh(app);
         self.publish_status(app);
     }
 
     pub fn handle_shortcut(&self, app: &AppHandle, shortcut: &Shortcut) {
+        if parse_hotkey(PANEL_HOTKEY, "Settings panel hotkey")
+            .map(|panel| panel.matches(shortcut.mods, shortcut.key))
+            .unwrap_or(false)
+        {
+            let open = !self.settings_panel_open.load(Ordering::Relaxed);
+            self.toggle_settings_panel_async(app, open);
+            return;
+        }
+
         let settings = self.settings();
         if let Ok(main) = parse_hotkey(&settings.hotkey, "Show/hide hotkey") {
             if main.matches(shortcut.mods, shortcut.key) {
@@ -360,6 +398,7 @@ impl OverlayService {
         // Push the visual settings to the overlay page immediately so opacity
         // and the frame animation update without restarting the game session.
         let _ = app.emit_to(WINDOW_LABEL, EVENT_SETTINGS, settings.clone());
+        let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_SETTINGS, settings.clone());
         app.state::<crate::metrics::MetricsService>()
             .set_overlay_enabled(settings.enabled, app);
         if !settings.enabled {
@@ -391,10 +430,137 @@ impl OverlayService {
         self.refresh(app);
     }
 
+    pub fn set_settings_panel_open(&self, app: &AppHandle, open: bool) -> Result<(), String> {
+        let game = if open {
+            let tracks = active_tracks(app);
+            if tracks.is_empty() {
+                return Err(
+                    "The in-game settings panel is available while a tracked game is running."
+                        .into(),
+                );
+            }
+            Some(
+                find_window_for_tracks(&tracks)
+                    .ok_or_else(|| "Could not locate the running game window.".to_string())?,
+            )
+        } else {
+            None
+        };
+        self.apply_settings_panel_open(app, open, game)
+    }
+
+    fn toggle_settings_panel_async(&self, app: &AppHandle, open: bool) {
+        if self
+            .settings_panel_toggle_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let app_handle = app.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("overlay-settings-toggle".into())
+            .spawn(move || {
+                let game = if open {
+                    let tracks = active_tracks(&app_handle);
+                    if tracks.is_empty() {
+                        Err("The in-game settings panel is available while a tracked game is running."
+                            .to_string())
+                    } else {
+                        find_window_for_tracks(&tracks)
+                            .map(Some)
+                            .ok_or_else(|| "Could not locate the running game window.".to_string())
+                    }
+                } else {
+                    Ok(None)
+                };
+                let main_thread_app = app_handle.clone();
+                if let Err(error) = app_handle.run_on_main_thread(move || {
+                    if let Some(service) = main_thread_app.try_state::<OverlayService>() {
+                        let result = game.and_then(|game| {
+                            service.apply_settings_panel_open(&main_thread_app, open, game)
+                        });
+                        if let Err(error) = result {
+                            eprintln!("[overlay] {error}");
+                            service.emit_toast(&main_thread_app, &error);
+                        }
+                        service
+                            .settings_panel_toggle_pending
+                            .store(false, Ordering::Release);
+                    }
+                }) {
+                    eprintln!("[overlay] could not schedule settings panel toggle: {error}");
+                    if let Some(service) = app_handle.try_state::<OverlayService>() {
+                        service
+                            .settings_panel_toggle_pending
+                            .store(false, Ordering::Release);
+                    }
+                }
+            });
+        if let Err(error) = spawn_result {
+            self.settings_panel_toggle_pending
+                .store(false, Ordering::Release);
+            let message = format!("Could not start settings panel toggle: {error}");
+            eprintln!("[overlay] {message}");
+            self.emit_toast(app, &message);
+        }
+    }
+
+    fn apply_settings_panel_open(
+        &self,
+        app: &AppHandle,
+        open: bool,
+        game: Option<GameWindow>,
+    ) -> Result<(), String> {
+        if self.settings_panel_open.load(Ordering::Relaxed) == open {
+            return Ok(());
+        }
+        let panel = app
+            .get_webview_window(SETTINGS_WINDOW_LABEL)
+            .ok_or_else(|| "The in-game settings window is unavailable.".to_string())?;
+        if open {
+            let game = game
+                .ok_or_else(|| "Could not locate the running game window.".to_string())?;
+            panel
+                .set_ignore_cursor_events(false)
+                .map_err(|error| format!("Could not enable settings panel input: {error}"))?;
+            panel
+                .set_focusable(true)
+                .map_err(|error| format!("Could not enable settings panel focus: {error}"))?;
+            place_settings_window(&panel, &game)?;
+            panel
+                .show()
+                .map_err(|error| format!("Could not show the settings panel: {error}"))?;
+            self.settings_panel_open.store(true, Ordering::Relaxed);
+            let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_PANEL, true);
+            panel
+                .set_focus()
+                .map_err(|error| format!("Could not focus the settings panel: {error}"))?;
+        } else {
+            panel
+                .hide()
+                .map_err(|error| format!("Could not hide the settings panel: {error}"))?;
+            self.settings_panel_open.store(false, Ordering::Relaxed);
+            let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_PANEL, false);
+            panel
+                .set_focusable(false)
+                .map_err(|error| format!("Could not disable settings panel focus: {error}"))?;
+            panel
+                .set_ignore_cursor_events(true)
+                .map_err(|error| format!("Could not disable settings panel input: {error}"))?;
+        }
+        Ok(())
+    }
+
     pub fn shutdown(&self, app: &AppHandle) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.unregister_current(app);
+        self.settings_panel_open.store(false, Ordering::Relaxed);
         if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+            hide_window(&window);
+        }
+        if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
             hide_window(&window);
         }
     }
@@ -406,12 +572,30 @@ impl OverlayService {
         };
         configure_window(&window);
         hide_window(&window);
+        if let Some(panel) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+            configure_settings_window(&panel);
+            hide_window(&panel);
+            let app_handle = app.clone();
+            panel.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    if let Some(service) = app_handle.try_state::<OverlayService>() {
+                        if let Err(error) = service.set_settings_panel_open(&app_handle, false) {
+                            eprintln!("[overlay] could not close settings panel: {error}");
+                        }
+                    }
+                }
+            });
+        } else {
+            eprintln!("[overlay] settings panel window is missing from the configuration");
+        }
         let service = app.state::<OverlayService>();
         if let Err(error) = service.register_hotkeys_for(app, &service.settings()) {
             eprintln!("[overlay] {error}");
         }
         let initial_settings = service.settings();
         let _ = app.emit_to(WINDOW_LABEL, EVENT_SETTINGS, initial_settings.clone());
+        let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_SETTINGS, initial_settings.clone());
         app.state::<crate::metrics::MetricsService>()
             .set_overlay_enabled(initial_settings.enabled, app);
         service.start_poller(app.clone());
@@ -465,6 +649,28 @@ impl OverlayService {
                 return Err(hotkey_failure(&settings.layout_hotkey, &error));
             }
             registered.push(settings.layout_hotkey.clone());
+        }
+
+        let panel = parse_hotkey(PANEL_HOTKEY, "Settings panel hotkey")?;
+        let collides_with_settings =
+            panel.matches(main.mods, main.key)
+                || layout
+                    .as_ref()
+                    .map(|layout| panel.matches(layout.mods, layout.key))
+                    .unwrap_or(false);
+        if collides_with_settings {
+            eprintln!(
+                "[overlay] {PANEL_HOTKEY} is reserved for the in-game settings panel; choose a different HUD hotkey"
+            );
+        } else {
+            match app.global_shortcut().register(PANEL_HOTKEY) {
+                Ok(()) => registered.push(PANEL_HOTKEY.to_string()),
+                Err(error) => {
+                    eprintln!(
+                        "[overlay] settings panel hotkey {PANEL_HOTKEY} could not be registered: {error}"
+                    );
+                }
+            }
         }
 
         if let Ok(mut guard) = self.registered.lock() {
@@ -584,6 +790,17 @@ impl OverlayService {
             find_window_for_tracks(&tracks)
         };
 
+        if self.settings_panel_open.load(Ordering::Relaxed) {
+            if let (Some(panel), Some(game)) = (
+                app.get_webview_window(SETTINGS_WINDOW_LABEL),
+                game.as_ref(),
+            ) {
+                if let Err(error) = place_settings_window(&panel, game) {
+                    eprintln!("[overlay] could not reposition settings panel: {error}");
+                }
+            }
+        }
+
         if !settings.enabled || tracks.is_empty() {
             self.desired_visible.store(false, Ordering::Relaxed);
             self.clear_hide_deadline();
@@ -657,6 +874,7 @@ impl OverlayService {
         OverlayStatus {
             settings,
             visible,
+            settings_panel_open: self.settings_panel_open.load(Ordering::Relaxed),
             game_running,
             game_window_found: game.is_some(),
             exclusive_fullscreen: game.map(|game| game.fullscreen).unwrap_or(false),
@@ -996,6 +1214,58 @@ fn configure_window(window: &WebviewWindow) {
     }
 }
 
+fn configure_settings_window(window: &WebviewWindow) {
+    if let Err(error) = window.set_ignore_cursor_events(true) {
+        eprintln!("[overlay] could not initialize settings panel input: {error}");
+    }
+    if let Err(error) = window.set_focusable(false) {
+        eprintln!("[overlay] could not initialize settings panel focus: {error}");
+    }
+}
+
+fn place_settings_window(window: &WebviewWindow, game: &GameWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        };
+
+        let handle = raw_hwnd(window)
+            .ok_or_else(|| "Could not access the settings panel window handle.".to_string())?;
+        let scale = game.dpi as f64 / 96.0;
+        let margin = (20.0 * scale).round() as i32;
+        let work_width = game.work.right - game.work.left;
+        let work_height = game.work.bottom - game.work.top;
+        let width = ((SETTINGS_PANEL_WIDTH * scale).round() as i32)
+            .min(work_width - margin * 2);
+        let height = ((SETTINGS_PANEL_HEIGHT * scale).round() as i32)
+            .min(work_height - margin * 2);
+        if width <= 0 || height <= 0 {
+            return Err("The game display is too small for the settings panel.".into());
+        }
+        let x = game.work.right - width - margin;
+        let y = game.work.top + margin;
+        unsafe {
+            SetWindowPos(
+                handle,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        }
+        .map_err(|error| format!("Could not position settings panel: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, game);
+        Ok(())
+    }
+}
+
 #[cfg(not(windows))]
 fn configure_window(window: &WebviewWindow) {
     let _ = window.set_ignore_cursor_events(true);
@@ -1113,4 +1383,13 @@ pub fn overlay_set_content_size(
 ) -> Result<(), String> {
     service.set_content_size(&app, width, height);
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_overlay_settings_panel_open(
+    app: AppHandle,
+    service: State<'_, OverlayService>,
+    open: bool,
+) -> Result<(), String> {
+    service.set_settings_panel_open(&app, open)
 }

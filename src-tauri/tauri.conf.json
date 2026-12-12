@@ -40,6 +40,23 @@
         "height": 96,
         "x": 24,
         "y": 24
+      },
+      {
+        "label": "overlay-settings",
+        "title": "SMOZ In-game Settings",
+        "url": "overlay-settings.html",
+        "visible": false,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focusable": false,
+        "width": 380,
+        "height": 720,
+        "x": 24,
+        "y": 24
       }
     ],
     "security": {
@@ -74,7 +91,7 @@
   "plugins": {
     "tray": {},
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYzMEUwRjhFRjMzODUzRjcKUldUM1V6anpqZzhPWTRiUDByUERiRSswVTJFVEk3bVpDVkp3OUhqaWY2QlJ0REpXcU5nc2RjSlIK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkzMEUzNUU5NEU3OENGNEQKUldSTnozaE82VFVPa3loNG92RWlhM2k4WWVkWXU0ZG1JaGU1NFpYVlozK0xqdVhrRWtqR0IxR2wK",
       "endpoints": ["https://github.com/COPYProgrammer168/smoz-launcher/releases/latest/download/latest.json"],
       "windows": {
         "installMode": "passive"

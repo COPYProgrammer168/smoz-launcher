@@ -1,3 +1,4 @@
+use crate::discord_rpc;
 use tauri::AppHandle;
 
 const DISCORD_APP_ID: &str = "1579429653716926567";
@@ -17,6 +18,16 @@ pub fn discord_clear_presence(_app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn discord_status() -> Result<bool, String> {
     Ok(false)
+}
+
+#[tauri::command]
+pub fn discord_set_game(name: String) -> Result<(), String> {
+    discord_rpc::set_game(&name)
+}
+
+#[tauri::command]
+pub fn discord_set_idle() -> Result<(), String> {
+    discord_rpc::set_idle()
 }
 
 #[tauri::command]
