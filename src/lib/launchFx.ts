@@ -1,6 +1,6 @@
 import type { Game } from "./db";
 import type { LaunchEffect } from "./settings";
-import { artUrl } from "./format";
+import { artUrl, isVideoPath } from "./format";
 
 export const FX = {
   circle: 280,
@@ -768,7 +768,8 @@ export function createFxController(elements: FxElements): FxController {
     if (elements.title) elements.title.textContent = game.name;
     if (elements.labelText) elements.labelText.textContent = "LAUNCHING";
 
-    const coverSrc = artUrl(game.coverPath ?? game.bannerPath);
+    const stillCover = isVideoPath(game.coverPath) ? game.bannerPath : game.coverPath;
+    const coverSrc = artUrl(stillCover ?? game.bannerPath);
     if (elements.cover && elements.coverFallback) {
       if (coverSrc) {
         elements.cover.src = coverSrc;

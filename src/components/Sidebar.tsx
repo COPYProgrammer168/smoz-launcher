@@ -1,7 +1,7 @@
 ﻿import { useEffect, useState } from "react";
 import { NavLink } from "react-router-dom";
 import { getVersion } from "@tauri-apps/api/app";
-import { BarChart3, Briefcase, Cpu, Layers, Library, Settings } from "lucide-react";
+import { BarChart3, Briefcase, Cpu, Library, Settings } from "lucide-react";
 import { cn } from "../lib/cn";
 import { version as fallbackVersion } from "../../package.json";
 
@@ -9,7 +9,6 @@ const links = [
   { to: "/library", label: "Library", icon: Library },
   { to: "/apps", label: "Apps", icon: Briefcase },
   { to: "/stats", label: "Stats", icon: BarChart3 },
-  { to: "/collections", label: "Collections", icon: Layers },
   { to: "/gpu", label: "GPU", icon: Cpu },
   { to: "/settings", label: "Settings", icon: Settings },
 ];

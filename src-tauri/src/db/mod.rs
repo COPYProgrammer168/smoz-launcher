@@ -43,7 +43,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let has_launch_effect: bool = conn
             .query_row(
@@ -53,6 +53,15 @@ mod tests {
             )
             .unwrap();
         assert!(has_launch_effect);
+
+        let has_total_seconds: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name = 'total_seconds'",
+                [],
+                |row| row.get::<_, i64>(0).map(|count| count > 0),
+            )
+            .unwrap();
+        assert!(has_total_seconds);
     }
 
     #[test]
@@ -87,7 +96,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let has_launch_effect: bool = conn
             .query_row(
@@ -97,6 +106,15 @@ mod tests {
             )
             .unwrap();
         assert!(has_launch_effect);
+
+        let has_total_seconds: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name = 'total_seconds'",
+                [],
+                |row| row.get::<_, i64>(0).map(|count| count > 0),
+            )
+            .unwrap();
+        assert!(has_total_seconds);
     }
 
     #[test]

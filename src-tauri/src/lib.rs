@@ -32,6 +32,7 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let connection = db::open(data_dir.join("smoz.db")).map_err(std::io::Error::other)?;
             commands::sessions::recover_stale(&connection);
+            commands::apps::recover_stale_app_sessions(&connection);
 
             app.manage(state::AppState {
                 db: Mutex::new(connection),

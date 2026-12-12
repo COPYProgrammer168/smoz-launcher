@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Row};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db;
 use crate::db::models::{WorkApp, WorkAppInput};
 use crate::state::AppState;
 
 const COLUMNS: &str =
-    "id, name, exe_path, args, icon_path, added_at, last_launched, launch_effect";
+    "id, name, exe_path, args, icon_path, added_at, last_launched, launch_effect, total_seconds";
 
 fn map_app(row: &Row<'_>) -> rusqlite::Result<WorkApp> {
     Ok(WorkApp {
@@ -20,6 +20,7 @@ fn map_app(row: &Row<'_>) -> rusqlite::Result<WorkApp> {
         added_at: row.get("added_at")?,
         last_launched: row.get("last_launched")?,
         launch_effect: row.get::<_, Option<String>>("launch_effect")?,
+        total_seconds: row.get::<_, i64>("total_seconds")?,
     })
 }
 
@@ -107,6 +108,7 @@ pub fn create_app(
         args: input.args.unwrap_or_default(),
         icon_path,
         launch_effect: Some(launch_effect),
+        total_seconds: 0,
         added_at: db::now(),
         last_launched: None,
     };
@@ -173,6 +175,7 @@ pub fn update_app(
         args: input.args.unwrap_or_default(),
         icon_path,
         launch_effect: Some("full".into()),
+        total_seconds: existing.total_seconds,
         added_at: existing.added_at,
         last_launched: existing.last_launched,
     };
@@ -220,7 +223,11 @@ pub fn delete_app(id: String, app: AppHandle, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
-pub fn launch_app(id: String, state: State<'_, AppState>) -> Result<(), String> {
+pub fn launch_app(
+    id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let conn = db::lock_mutex(&state.db)?;
     let entry: Option<(String, String, String)> = conn
         .query_row(
@@ -243,19 +250,19 @@ pub fn launch_app(id: String, state: State<'_, AppState>) -> Result<(), String> 
     let dir = Path::new(&exe_path)
         .parent()
         .unwrap_or_else(|| Path::new("C:\\"));
-    match std::process::Command::new(&exe_path)
+    let child = match std::process::Command::new(&exe_path)
         .args(crate::commands::launch::parse_args(&args))
         .current_dir(dir)
         .spawn()
     {
-        Ok(_) => {}
+        Ok(child) => child,
         Err(error) if error.raw_os_error() == Some(740) => {
             return Err(format!(
                 "{name} requires administrator permission. Start SMOZ Launcher as administrator to open it."
             ));
         }
         Err(error) => return Err(format!("Could not start {name}: {error}")),
-    }
+    };
 
     let conn = db::lock_mutex(&state.db)?;
     conn.execute(
@@ -263,7 +270,156 @@ pub fn launch_app(id: String, state: State<'_, AppState>) -> Result<(), String> 
         params![id, db::now()],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+
+    track_work_time(app, id, exe_path, child);
     Ok(())
+}
+
+const WORK_TIME_EVENT: &str = "work-app-time";
+
+/// Tracks how long a launched app stays open and records it as a work session.
+fn track_work_time(
+    app: AppHandle,
+    app_id: String,
+    exe_path: String,
+    mut child: std::process::Child,
+) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let started = chrono::Utc::now();
+        let session_id = crate::db::new_id();
+        if let Ok(conn) = db::lock_mutex(&state.db) {
+            let _ = conn.execute(
+                "INSERT INTO app_sessions (id, app_id, started_at, heartbeat_at)
+                 VALUES (?1, ?2, ?3, ?3)",
+                params![session_id, app_id, started.to_rfc3339()],
+            );
+        }
+
+        // Wait for the app to appear (spawners can hand off to another
+        // process), then count until it has been gone for two polls.
+        let mut seen = false;
+        let mut misses: u32 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+
+            let child_alive = matches!(child.try_wait(), Ok(None));
+            let alive = child_alive || app_process_alive(&exe_path);
+
+            if alive {
+                seen = true;
+                misses = 0;
+                if let Ok(conn) = db::lock_mutex(&state.db) {
+                    let now = chrono::Utc::now().to_rfc3339();
+                    let _ = conn.execute(
+                        "UPDATE app_sessions SET heartbeat_at = ?2 WHERE id = ?1",
+                        params![session_id, now],
+                    );
+                }
+            } else {
+                misses += 1;
+                let limit = if seen { 2 } else { 5 };
+                if misses >= limit {
+                    break;
+                }
+            }
+        }
+
+        let ended = chrono::Utc::now();
+        let duration = if seen {
+            (ended - started).num_seconds().max(0)
+        } else {
+            0
+        };
+        if let Ok(conn) = db::lock_mutex(&state.db) {
+            let _ = conn.execute(
+                "UPDATE app_sessions SET ended_at = ?2, duration_seconds = ?3 WHERE id = ?1",
+                params![session_id, ended.to_rfc3339(), duration],
+            );
+            let _ = conn.execute(
+                "UPDATE apps SET total_seconds = total_seconds + ?2 WHERE id = ?1",
+                params![app_id, duration],
+            );
+        }
+        let _ = app.emit_to("main", WORK_TIME_EVENT, app_id);
+    });
+}
+
+fn app_process_alive(exe_path: &str) -> bool {
+    let target_name = Path::new(exe_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if target_name.is_empty() {
+        return false;
+    }
+
+    let self_pid = std::process::id();
+    let snapshot = crate::metrics::system_telemetry::snapshot_processes();
+    for pid in snapshot.keys().copied() {
+        if pid == self_pid {
+            continue;
+        }
+        if let Some(image) = crate::metrics::system_telemetry::process_image_path(pid) {
+            if image
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(exe_path)
+            {
+                return true;
+            }
+        } else if let Some((_, name)) = snapshot.get(&pid) {
+            if name.eq_ignore_ascii_case(target_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Closes app sessions left open by a previous launcher run, using the last
+/// heartbeat so time is not counted while the launcher was not watching.
+pub fn recover_stale_app_sessions(conn: &rusqlite::Connection) {
+    let rows = conn
+        .prepare(
+            "SELECT id, app_id, started_at, heartbeat_at
+             FROM app_sessions WHERE ended_at IS NULL",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+
+    for (id, app_id, started_at, heartbeat_at) in rows {
+        let duration = rfc3339_diff_seconds(&started_at, &heartbeat_at);
+        let _ = conn.execute(
+            "UPDATE app_sessions SET ended_at = ?2, duration_seconds = ?3 WHERE id = ?1",
+            params![id, heartbeat_at, duration],
+        );
+        let _ = conn.execute(
+            "UPDATE apps SET total_seconds = total_seconds + ?2 WHERE id = ?1",
+            params![app_id, duration],
+        );
+    }
+}
+
+fn rfc3339_diff_seconds(start: &str, end: &str) -> i64 {
+    match (
+        chrono::DateTime::parse_from_rfc3339(start),
+        chrono::DateTime::parse_from_rfc3339(end),
+    ) {
+        (Ok(start), Ok(end)) => (end - start).num_seconds().max(0),
+        _ => 0,
+    }
 }
 
 #[tauri::command]
@@ -485,5 +641,6 @@ mod tests {
             .unwrap();
         assert_eq!(app.id, "a1");
         assert_eq!(app.launch_effect.as_deref(), Some("full"));
+        assert_eq!(app.total_seconds, 0);
     }
 }

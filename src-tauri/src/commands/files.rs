@@ -32,6 +32,9 @@ pub fn extension_for(path: &str) -> Option<&'static str> {
             "jpg" | "jpeg" => "jpg",
             "png" => "png",
             "webp" => "webp",
+            "mp4" => "mp4",
+            "webm" => "webm",
+            "m4v" => "m4v",
             _ => "invalid",
         })
         .filter(|ext| *ext != "invalid")
@@ -44,22 +47,24 @@ pub fn save_image_bytes(
     extension: &str,
 ) -> Result<String, String> {
     let dir = asset_dir(app, kind)?;
-    let extension = if ["png", "jpg", "webp"].contains(&extension) {
+    let extension = if ["png", "jpg", "webp", "mp4", "webm", "m4v"].contains(&extension) {
         extension
     } else {
         "png"
     };
     let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), extension));
-    std::fs::write(&path, bytes).map_err(|e| format!("Could not save the image: {e}"))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("Could not save the file: {e}"))?;
     Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
 pub fn import_image(app: AppHandle, source: String, kind: String) -> Result<String, String> {
-    let extension =
-        extension_for(&source).ok_or_else(|| "Choose a PNG, JPG or WebP image.".to_string())?;
-    let bytes = std::fs::read(&source).map_err(|e| format!("Could not read that image: {e}"))?;
-    save_image_bytes(&app, &kind, &bytes, extension)
+    let extension = extension_for(&source)
+        .ok_or_else(|| "Choose a PNG, JPG or WebP image, or an MP4/WebM video.".to_string())?;
+    let dir = asset_dir(&app, &kind)?;
+    let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), extension));
+    std::fs::copy(&source, &path).map_err(|e| format!("Could not copy that file: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -68,7 +73,7 @@ pub fn delete_image(path: String) -> Result<(), String> {
         return Err("That file is not managed by SMOZ Launcher.".into());
     }
     if Path::new(&path).exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("Could not delete the image: {e}"))?;
+        std::fs::remove_file(&path).map_err(|e| format!("Could not delete the file: {e}"))?;
     }
     Ok(())
 }
@@ -143,4 +148,19 @@ pub fn scan_folder(
 
     found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extension_for;
+
+    #[test]
+    fn accepts_image_and_video_covers() {
+        assert_eq!(extension_for("C:\\art\\cover.PNG"), Some("png"));
+        assert_eq!(extension_for("cover.jpeg"), Some("jpg"));
+        assert_eq!(extension_for("clip.mp4"), Some("mp4"));
+        assert_eq!(extension_for("clip.webm"), Some("webm"));
+        assert_eq!(extension_for("clip.M4V"), Some("m4v"));
+        assert_eq!(extension_for("clip.avi"), None);
+    }
 }

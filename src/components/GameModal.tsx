@@ -4,7 +4,8 @@ import GlowButton from "./GlowButton";
 import Select from "./ui/Select";
 import GlassCard from "./GlassCard";
 import HudFrame from "./HudFrame";
-import { pickExe, pickImage } from "../lib/dialog";
+import CoverMedia from "./CoverMedia";
+import { pickCoverMedia, pickExe, pickImage } from "../lib/dialog";
 import { artUrl } from "../lib/format";
 import { db, type ArtworkGame, type ArtworkImage, type ArtworkOptions, type Game } from "../lib/db";
 import { getApiKey, getGpuDefaults } from "../lib/settings";
@@ -97,7 +98,7 @@ export default function GameModal({
 
   const chooseImage = async (kind: "cover" | "banner") => {
     try {
-      const source = await pickImage();
+      const source = kind === "cover" ? await pickCoverMedia() : await pickImage();
       if (!source) return;
       const saved = await db.importImage(source, kind);
       if (kind === "cover") setCoverPath(saved);
@@ -119,7 +120,7 @@ export default function GameModal({
       const key = await getApiKey();
       setApiKey(key);
       if (!key) {
-        setError("Add a SteamGridDB API key in Settings to search artwork. Manual images still work.");
+        setError("Add a SteamGridDB API key in Settings to search artwork. Manual covers still work.");
         return;
       }
       const results = await db.searchArtwork(name.trim(), key);
@@ -328,11 +329,13 @@ export default function GameModal({
                 const url = artUrl(path);
                 return (
                   <div key={kind} className="rounded-[8px] border border-[color:var(--border-gold)] p-3">
-                    <p className={label}>{kind === "cover" ? "Cover" : "Banner"}</p>
+                    <p className={label}>
+                      {kind === "cover" ? "Cover · image or video" : "Banner"}
+                    </p>
                     <div className="mt-2 flex h-20 items-center gap-3">
                       <div className="grid h-20 w-14 shrink-0 place-items-center overflow-hidden rounded-[8px] border border-[color:var(--border-gold)] bg-white/[0.04]">
                         {url ? (
-                          <img src={url} alt="" className="h-full w-full object-cover" />
+                          <CoverMedia src={url} className="h-full w-full object-cover" />
                         ) : (
                           <ImageIcon size={18} className="text-hud-muted/60" />
                         )}

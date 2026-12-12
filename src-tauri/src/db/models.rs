@@ -49,6 +49,7 @@ pub struct WorkApp {
     pub added_at: String,
     pub last_launched: Option<String>,
     pub launch_effect: Option<String>,
+    pub total_seconds: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

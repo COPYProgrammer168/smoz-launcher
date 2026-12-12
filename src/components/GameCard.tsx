@@ -17,6 +17,7 @@ import { db, type Collection, type Game } from "../lib/db";
 import { cn } from "../lib/cn";
 import { artUrl, formatClock, formatDuration, formatRelative, initials } from "../lib/format";
 import Button from "./ui/Button";
+import CoverMedia from "./CoverMedia";
 
 interface GameCardProps {
   game: Game;
@@ -223,9 +224,8 @@ export default function GameCard({
     >
       <div className="game-card-cover relative aspect-[3/4] w-full">
         {cover ? (
-          <img
+          <CoverMedia
             src={cover}
-            alt=""
             className="game-card-cover-img h-full w-full object-cover"
           />
         ) : (

@@ -45,6 +45,11 @@ export function artUrl(path: string | null | undefined): string | null {
   return path ? convertFileSrc(path) : null;
 }
 
+export function isVideoPath(path: string | null | undefined): boolean {
+  if (!path) return false;
+  return /\.(mp4|webm|m4v)$/i.test(path);
+}
+
 export function initials(name: string): string {
   return name
     .split(/\s+/)

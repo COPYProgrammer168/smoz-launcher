@@ -14,6 +14,7 @@ import Select from "../components/ui/Select";
 import TextInput from "../components/ui/TextInput";
 import GlassCard from "../components/GlassCard";
 import HudFrame from "../components/HudFrame";
+import CoverMedia from "../components/CoverMedia";
 import { usePlaying } from "../components/PlayingProvider";
 import { cn } from "../lib/cn";
 import { db, type Game } from "../lib/db";
@@ -624,7 +625,7 @@ export default function GpuPage() {
                   >
                     <div className="grid h-12 w-9 shrink-0 place-items-center overflow-hidden rounded-[6px] border border-[color:var(--border-gold)] bg-white/[0.04]">
                       {cover ? (
-                        <img src={cover} alt="" className="h-full w-full object-cover" />
+                        <CoverMedia src={cover} className="h-full w-full object-cover" />
                       ) : (
                         <span className="font-display text-[11px] tracking-[0.12em] text-[color:var(--accent-soft)]/60">
                           {initials(game.name)}

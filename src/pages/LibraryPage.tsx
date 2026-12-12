@@ -9,6 +9,7 @@ import Select from "../components/ui/Select";
 import TextInput from "../components/ui/TextInput";
 import GlassCard from "../components/GlassCard";
 import HudFrame from "../components/HudFrame";
+import CoverMedia from "../components/CoverMedia";
 import { usePlaying } from "../components/PlayingProvider";
 import { cn } from "../lib/cn";
 import { FX, playLaunchEffect } from "../lib/launchFx";
@@ -201,7 +202,10 @@ export default function LibraryPage() {
       <HudFrame label="library // active" className="min-h-[280px]">
         <GlassCard className="relative flex min-h-[280px] items-end overflow-hidden p-7">
           {banner && (
-            <img src={banner} alt="" className="absolute inset-0 h-full w-full object-cover opacity-40" />
+            <CoverMedia
+              src={banner}
+              className="absolute inset-0 h-full w-full object-cover opacity-40"
+            />
           )}
           <div className="absolute inset-0 bg-gradient-to-r from-[#03060e] via-[#03060e]/80 to-transparent" />
           <div className="scanlines pointer-events-none absolute inset-0 opacity-20" />

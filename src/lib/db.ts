@@ -35,6 +35,7 @@ export interface WorkApp {
   iconPath: string | null;
   addedAt: string;
   lastLaunched: string | null;
+  totalSeconds: number;
 }
 
 export interface WorkAppInput {

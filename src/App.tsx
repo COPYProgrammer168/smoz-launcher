@@ -5,7 +5,6 @@ import LaunchOverlay from "./components/LaunchOverlay";
 import SplashScreen from "./components/SplashScreen";
 import LibraryPage from "./pages/LibraryPage";
 import AppsPage from "./pages/AppsPage";
-import CollectionsPage from "./pages/CollectionsPage";
 import GpuPage from "./pages/GpuPage";
 import SettingsPage from "./pages/SettingsPage";
 import DebugPage from "./pages/DebugPage";
@@ -42,7 +41,6 @@ export default function App() {
               </Suspense>
             }
           />
-          <Route path="/collections" element={<CollectionsPage />} />
           <Route path="/gpu" element={<GpuPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/debug" element={<DebugPage />} />

@@ -7,6 +7,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/003_session_tracking.sql"),
     include_str!("../../migrations/004_apps.sql"),
     include_str!("../../migrations/005_launch_effect.sql"),
+    include_str!("../../migrations/006_app_work_time.sql"),
 ];
 
 fn apps_has_launch_effect(conn: &Connection) -> Result<bool, String> {

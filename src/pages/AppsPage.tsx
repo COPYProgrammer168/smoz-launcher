@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { Briefcase, Pencil, Play, Plus, Search, Trash2 } from "lucide-react";
 import AppModal from "../components/AppModal";
 import Button from "../components/ui/Button";
@@ -6,7 +7,7 @@ import TextInput from "../components/ui/TextInput";
 import GlassCard from "../components/GlassCard";
 import HudFrame from "../components/HudFrame";
 import { cn } from "../lib/cn";
-import { artUrl, formatRelative, initials } from "../lib/format";
+import { artUrl, formatDuration, formatRelative, initials } from "../lib/format";
 import { db, type WorkApp } from "../lib/db";
 
 export default function AppsPage() {
@@ -29,6 +30,24 @@ export default function AppsPage() {
 
   useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("work-app-time", () => {
+      void refresh();
+    }).then((off) => {
+      if (disposed) {
+        off();
+      } else {
+        unlisten = off;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [refresh]);
 
   const filtered = useMemo(() => {
@@ -86,7 +105,7 @@ export default function AppsPage() {
             <h1 className="mt-2 font-display text-3xl tracking-[0.1em] text-white">Apps</h1>
             <p className="mt-3 text-sm leading-relaxed text-hud-muted">
               Everyday tools like VS Code and Adobe apps live here, separate from your game
-              library. Apps are simple launch shortcuts: no playtime, sessions, metrics or overlay.
+              library. SMOZ tracks how long each app stays open so you can see your work time.
             </p>
           </div>
           <Button icon={<Plus size={14} />} onClick={() => setModal({ app: null })}>
@@ -170,6 +189,11 @@ export default function AppsPage() {
                     </h3>
                     <p className="mt-0.5 truncate font-hud text-[11px] uppercase tracking-[0.08em] text-hud-muted">
                       {formatRelative(app.lastLaunched)}
+                    </p>
+                    <p className="mt-0.5 truncate font-hud text-[10px] uppercase tracking-[0.08em] text-hud-muted/70">
+                      {app.totalSeconds > 0
+                        ? `${formatDuration(app.totalSeconds)} worked`
+                        : "No time tracked yet"}
                     </p>
                     {app.args.trim() && (
                       <p className="mt-1 truncate font-mono text-[10px] text-hud-muted/60">
