@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use sysinfo::{
     CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
@@ -61,6 +62,206 @@ pub fn collect_game_pids(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>
     }
 
     pids
+}
+
+/// Includes PIDs reported by PresentMon that belong to the real game but are
+/// outside the launcher's process tree (common with launcher -> game handoffs).
+pub fn collect_game_pids_with_extra(
+    track: &TrackedGame,
+    snap: &HashMap<u32, (u32, String)>,
+    extra_pids: &[u32],
+) -> HashSet<u32> {
+    let mut pids = collect_game_pids(track, snap);
+    for &pid in extra_pids {
+        if track.baseline.contains(&pid) || !snap.contains_key(&pid) {
+            continue;
+        }
+        pids.extend(process_tree_pids(pid, snap));
+    }
+    pids
+}
+
+/// PID plus all of its descendants that are still alive.
+pub fn process_tree_pids(pid: u32, snap: &HashMap<u32, (u32, String)>) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    if !snap.contains_key(&pid) {
+        return pids;
+    }
+    pids.insert(pid);
+    for &child in snap.keys() {
+        if is_descendant(child, pid, snap) {
+            pids.insert(child);
+        }
+    }
+    pids
+}
+
+/// Full image path for a running process. Uses limited-information access so
+/// it works for other users' and most elevated processes without elevation.
+#[cfg(windows)]
+pub fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if result.is_err() || length == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buffer[..length as usize],
+    )))
+}
+
+#[cfg(not(windows))]
+pub fn process_image_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+fn normalized_path(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        text = rest.to_string();
+    }
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+fn path_is_in_folder(path: &Path, folder: &Path) -> bool {
+    let path = normalized_path(path);
+    let folder = normalized_path(folder);
+    if folder.is_empty() {
+        return false;
+    }
+    path == folder || path.starts_with(&format!("{folder}\\"))
+}
+
+fn is_generic_game_root(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return path.parent().is_none();
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "users"
+            | "windows"
+            | "steam"
+            | "steamapps"
+            | "common"
+            | "games"
+            | "desktop"
+            | "documents"
+            | "downloads"
+            | "appdata"
+            | "local"
+            | "roaming"
+    )
+}
+
+/// Whether a process image lives inside the configured game folder. For
+/// launchers that put the game next to the launcher folder (for example
+/// `C:\Naraka\tool` -> `C:\Naraka\program`), the immediate parent is accepted
+/// unless it is a shared root such as Program Files.
+pub fn path_is_in_install_folder(path: &Path, install_folder: &str) -> bool {
+    let folder_text = install_folder.trim();
+    if folder_text.is_empty() {
+        return false;
+    }
+    let folder = Path::new(folder_text);
+    if path_is_in_folder(path, folder) {
+        return true;
+    }
+    match folder.parent() {
+        Some(parent) if !is_generic_game_root(parent) => path_is_in_folder(path, parent),
+        _ => false,
+    }
+}
+
+/// PID of the foreground window's process, if any.
+#[cfg(windows)]
+pub fn foreground_window_pid() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_pid() -> Option<u32> {
+    None
+}
+
+/// PIDs of processes owning visible top-level windows, foreground first.
+/// Used to find a game window even when another app (terminal, Discord) is
+/// focused, or when the game window appeared after its launcher exited.
+#[cfg(windows)]
+pub fn visible_window_pids() -> Vec<u32> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let pids = &mut *(lparam.0 as *mut Vec<u32>);
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut pids = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut pids as *mut _ as isize));
+    }
+    if let Some(fg) = foreground_window_pid() {
+        if let Some(pos) = pids.iter().position(|p| *p == fg) {
+            pids.swap(0, pos);
+        } else {
+            pids.insert(0, fg);
+        }
+    }
+    pids
+}
+
+#[cfg(not(windows))]
+pub fn visible_window_pids() -> Vec<u32> {
+    Vec::new()
 }
 
 fn is_descendant(pid: u32, root: u32, snap: &HashMap<u32, (u32, String)>) -> bool {
@@ -190,33 +391,83 @@ pub fn sample_battery() -> (Option<u8>, Option<bool>) {
     }
 }
 
+/// (idle, kernel, user) 100 ns intervals. Kernel time includes idle time.
+#[cfg(windows)]
+fn system_cpu_times() -> Option<(u64, u64, u64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetSystemTimes;
+
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
+    }
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    Some((ticks(idle), ticks(kernel), ticks(user)))
+}
+
+#[cfg(not(windows))]
+fn system_cpu_times() -> Option<(u64, u64, u64)> {
+    None
+}
+
 pub struct SystemSampler {
     sys: Option<System>,
-    primed: bool,
+    previous_cpu_times: Option<(u64, u64, u64)>,
 }
 
 impl SystemSampler {
     pub fn new() -> Self {
         let mut sys = System::new().ok();
         if let Some(s) = sys.as_mut() {
-            s.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage().with_frequency());
+            s.refresh_cpu_specifics(CpuRefreshKind::nothing().with_frequency());
             s.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         }
-        Self { sys, primed: false }
+        Self {
+            sys,
+            previous_cpu_times: None,
+        }
     }
 
     pub fn sample(&mut self, game_pids: &HashSet<u32>) -> SystemSample {
         let (battery_percent, battery_charging) = sample_battery();
 
+        let current_cpu_times = system_cpu_times();
+        let cpu_total_percent = match (self.previous_cpu_times, current_cpu_times) {
+            (Some((prev_idle, prev_kernel, prev_user)), Some((idle, kernel, user))) => {
+                let idle_delta = idle.saturating_sub(prev_idle);
+                let kernel_delta = kernel.saturating_sub(prev_kernel);
+                let user_delta = user.saturating_sub(prev_user);
+                let total_delta = kernel_delta.saturating_add(user_delta);
+                if total_delta == 0 {
+                    None
+                } else {
+                    let busy_delta = kernel_delta
+                        .saturating_sub(idle_delta)
+                        .saturating_add(user_delta);
+                    round1(
+                        ((busy_delta as f64 / total_delta as f64) * 100.0)
+                            .clamp(0.0, 100.0) as f32,
+                    )
+                }
+            }
+            _ => None,
+        };
+        if current_cpu_times.is_some() {
+            self.previous_cpu_times = current_cpu_times;
+        }
+
         let Some(sys) = self.sys.as_mut() else {
             return SystemSample {
+                cpu_total_percent,
                 battery_percent,
                 battery_charging,
                 ..Default::default()
             };
         };
 
-        sys.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage().with_frequency());
+        sys.refresh_cpu_specifics(CpuRefreshKind::nothing().with_frequency());
         sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
 
         let pid_list: Vec<Pid> = game_pids.iter().map(|&p| Pid::from_u32(p)).collect();
@@ -227,12 +478,6 @@ impl SystemSampler {
                 ProcessRefreshKind::nothing().with_cpu(),
             );
         }
-
-        if !self.primed {
-            self.primed = true;
-        }
-
-        let cpu_total_percent = round1(sys.global_cpu_usage().clamp(0.0, 100.0));
 
         let cpu_count = sys.cpus().len().max(1) as f32;
         let cpu_clock_mhz = current_cpu_clock_mhz().or_else(|| {
@@ -309,8 +554,11 @@ mod tests {
             started_at: "2026-12-09T00:00:00Z".into(),
             last_heartbeat: Instant::now(),
             game_seen: true,
+            watch_seen: true,
             last_game_seen: Instant::now(),
             tracked_pids,
+            game_pids: HashSet::new(),
+            game_primary_pid: None,
         };
 
         let mut snap = HashMap::new();
@@ -327,5 +575,75 @@ mod tests {
         assert!(pids.contains(&202));
         assert!(!pids.contains(&100));
         assert!(!pids.contains(&300));
+    }
+
+    #[test]
+    fn accepts_game_next_to_launcher_subfolder() {
+        assert!(path_is_in_install_folder(
+            Path::new(r"C:\Naraka\program\NarakaBladepoint.exe"),
+            r"C:\Naraka\tool"
+        ));
+        assert!(path_is_in_install_folder(
+            Path::new(r"C:\Naraka\tool\LootHoarder.exe"),
+            r"C:\Naraka\tool"
+        ));
+        assert!(path_is_in_install_folder(
+            Path::new(
+                r"C:\Program Files (x86)\Racing Master\g112\Binaries\Win64\g112-Win64-Shipping.exe"
+            ),
+            r"C:\Program Files (x86)\Racing Master"
+        ));
+    }
+
+    #[test]
+    fn rejects_unrelated_and_shared_program_files_paths() {
+        assert!(!path_is_in_install_folder(
+            Path::new(r"C:\Program Files (x86)\Other\game.exe"),
+            r"C:\Program Files (x86)\Racing Master"
+        ));
+        assert!(!path_is_in_install_folder(
+            Path::new(r"C:\Windows\System32\notepad.exe"),
+            r"C:\Naraka\tool"
+        ));
+        assert!(!path_is_in_install_folder(
+            Path::new(r"C:\Other\game.exe"),
+            r"C:\Naraka\tool"
+        ));
+        assert!(!path_is_in_install_folder(
+            Path::new(r"C:\Naraka\other\game.exe"),
+            ""
+        ));
+    }
+
+    #[test]
+    fn extra_pids_add_their_descendants() {
+        let track = TrackedGame {
+            game_id: "g1".into(),
+            session_id: "s1".into(),
+            root_pid: Some(200),
+            job_handle: None,
+            exe_name: "Launcher.exe".into(),
+            watch_process: None,
+            baseline: HashSet::new(),
+            install_folder: r"C:\Naraka\tool".into(),
+            started_at: "2026-12-09T00:00:00Z".into(),
+            last_heartbeat: Instant::now(),
+            game_seen: false,
+            watch_seen: false,
+            last_game_seen: Instant::now(),
+            tracked_pids: HashSet::new(),
+            game_pids: HashSet::new(),
+            game_primary_pid: None,
+        };
+
+        let mut snap = HashMap::new();
+        snap.insert(200, (1, "Launcher.exe".into()));
+        snap.insert(300, (1, "NarakaBladepoint.exe".into()));
+        snap.insert(301, (300, "CrashReporter.exe".into()));
+
+        let pids = collect_game_pids_with_extra(&track, &snap, &[300]);
+        assert!(pids.contains(&200));
+        assert!(pids.contains(&300));
+        assert!(pids.contains(&301));
     }
 }

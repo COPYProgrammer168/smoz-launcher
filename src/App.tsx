@@ -4,6 +4,7 @@ import AppShell from "./components/AppShell";
 import LaunchOverlay from "./components/LaunchOverlay";
 import SplashScreen from "./components/SplashScreen";
 import LibraryPage from "./pages/LibraryPage";
+import AppsPage from "./pages/AppsPage";
 import CollectionsPage from "./pages/CollectionsPage";
 import GpuPage from "./pages/GpuPage";
 import SettingsPage from "./pages/SettingsPage";
@@ -32,6 +33,7 @@ export default function App() {
             element={phase === "loading" ? null : <Navigate to="/library" replace />}
           />
           <Route path="/library" element={<LibraryPage />} />
+          <Route path="/apps" element={<AppsPage />} />
           <Route
             path="/stats"
             element={

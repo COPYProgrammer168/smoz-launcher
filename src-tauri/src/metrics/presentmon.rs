@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::metrics::types::{round1, round2, EnableFpsCaptureResult, FpsCaptureStatus};
+use crate::metrics::types::{
+    round1, round2, EnableFpsCaptureResult, FpsCaptureStatus, PresentMonDiagnostic,
+};
 
 const SPARKLINE_LEN: usize = 120;
 const ROLLING_WINDOW_SECS: f64 = 20.0;
@@ -25,6 +27,7 @@ pub struct PresentMonHeader {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedFrame {
     pub pid: Option<u32>,
+    pub application: Option<String>,
     pub swapchain: String,
     pub dropped: bool,
     pub time_s: Option<f64>,
@@ -50,12 +53,18 @@ pub fn parse_csv_header(line: &str) -> Option<PresentMonHeader> {
             .find_map(|name| cols.iter().position(|c| c == name))
     };
 
-    // Prefer MsBetweenPresents; fall back to FrameTime (v2 metrics).
+    // Prefer MsBetweenPresents (v1); fall back to FrameTime (v2 metrics).
     let frametime_idx = find(&["msbetweenpresents", "frametime"])?;
 
-    let (time_idx, time_is_ms) = if let Some(idx) = find(&["timeinseconds", "cpustarttime"]) {
+    // v1: TimeInSeconds / TimeInMs are real time in those units.
+    // v2: CPUStartTime is the QPC timestamp; the sidecar is launched with
+    // --qpc_time_ms, so it arrives in milliseconds. The other v2 time
+    // columns are also milliseconds after conversion.
+    let (time_idx, time_is_ms) = if let Some(idx) = find(&["timeinseconds"]) {
         (Some(idx), false)
-    } else if let Some(idx) = find(&["timeinms", "cpustartqpctime", "qpctime"]) {
+    } else if let Some(idx) = find(&["timeinms"]) {
+        (Some(idx), true)
+    } else if let Some(idx) = find(&["cpustarttime", "cpustartqpctime", "qpctime"]) {
         (Some(idx), true)
     } else {
         (None, false)
@@ -90,6 +99,12 @@ pub fn parse_csv_row(header: &PresentMonHeader, line: &str) -> Option<ParsedFram
         .and_then(|i| fields.get(i))
         .and_then(|s| s.trim().parse::<u32>().ok());
 
+    let application = header
+        .application_idx
+        .and_then(|i| fields.get(i))
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty());
+
     let swapchain = header
         .swapchain_idx
         .and_then(|i| fields.get(i))
@@ -115,6 +130,7 @@ pub fn parse_csv_row(header: &PresentMonHeader, line: &str) -> Option<ParsedFram
 
     Some(ParsedFrame {
         pid,
+        application,
         swapchain,
         dropped,
         time_s,
@@ -140,9 +156,11 @@ pub struct FpsSnapshot {
 /// Computes rolling FPS, 1% low, 0.1% low, and sparkline frametimes from
 /// streamed PresentMon frame events.
 pub struct FpsTracker {
-    chains: HashMap<String, VecDeque<FrameSample>>,
-    synthetic_time_s: HashMap<String, f64>,
-    last_frame_instant: Option<Instant>,
+    chains: HashMap<(Option<u32>, String), VecDeque<FrameSample>>,
+    synthetic_time_s: HashMap<(Option<u32>, String), f64>,
+    /// Last frame arrival per PID, so a stopped game cannot borrow freshness
+    /// from another process's frames.
+    last_frame_instant: HashMap<Option<u32>, Instant>,
 }
 
 impl Default for FpsTracker {
@@ -156,19 +174,62 @@ impl FpsTracker {
         Self {
             chains: HashMap::new(),
             synthetic_time_s: HashMap::new(),
-            last_frame_instant: None,
+            last_frame_instant: HashMap::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.chains.clear();
         self.synthetic_time_s.clear();
-        self.last_frame_instant = None;
+        self.last_frame_instant.clear();
+    }
+
+    /// PIDs that produced a frame within `max_age`, used to tell a real game
+    /// apart from launchers and anti-cheat helpers that only own a window.
+    pub fn recent_pids(&self, now: Instant, max_age: Duration) -> HashSet<u32> {
+        self.last_frame_instant
+            .iter()
+            .filter_map(|(pid, at)| {
+                let pid = (*pid)?;
+                let fresh = now.saturating_duration_since(*at) <= max_age;
+                fresh.then_some(pid)
+            })
+            .collect()
+    }
+
+    /// Frames presented per PID within `max_age`. The game normally presents
+    /// far more than a launcher or anti-cheat splash, so this ranks candidates.
+    pub fn recent_frame_counts(&self, now: Instant, max_age: Duration) -> HashMap<u32, usize> {
+        let window_s = max_age.as_secs_f64();
+        let mut counts = HashMap::new();
+        for ((pid, _), chain) in &self.chains {
+            let Some(pid) = *pid else { continue };
+            let fresh = self
+                .last_frame_instant
+                .get(&Some(pid))
+                .map(|at| now.saturating_duration_since(*at) <= max_age)
+                .unwrap_or(false);
+            let Some(latest) = chain.back().map(|f| f.time_s) else {
+                continue;
+            };
+            if !fresh {
+                continue;
+            }
+            let recent = chain
+                .iter()
+                .rev()
+                .take_while(|f| latest - f.time_s <= window_s)
+                .count();
+            *counts.entry(pid).or_insert(0) += recent;
+        }
+        counts
     }
 
     pub fn push_frame(&mut self, frame: ParsedFrame, now: Instant) {
-        self.last_frame_instant = Some(now);
-        let key = frame.swapchain;
+        self.last_frame_instant.insert(frame.pid, now);
+        // Key by process as well as swapchain: PresentMon runs unfiltered, so
+        // unrelated applications must never be mixed into the game's FPS.
+        let key = (frame.pid, frame.swapchain);
 
         let time_s = match frame.time_s {
             Some(t) => t,
@@ -200,12 +261,14 @@ impl FpsTracker {
     }
 
     /// Select the primary active swapchain (the one with the most recent
-    /// frames in the last second, breaking ties by total frames).
-    fn active_chain(&self) -> Option<&VecDeque<FrameSample>> {
+    /// frames in the last second, breaking ties by total frames). When
+    /// `pid` is given, only that process's chains are considered.
+    fn active_chain(&self, pid: Option<u32>) -> Option<(Option<u32>, &VecDeque<FrameSample>)> {
         self.chains
-            .values()
-            .filter(|q| !q.is_empty())
-            .max_by_key(|q| {
+            .iter()
+            .filter(|((chain_pid, _), q)| !q.is_empty() && (pid.is_none() || *chain_pid == pid))
+            .map(|((chain_pid, _), q)| (*chain_pid, q))
+            .max_by_key(|(_, q)| {
                 let latest = q.back().map(|f| f.time_s).unwrap_or(0.0);
                 let recent = q
                     .iter()
@@ -216,39 +279,41 @@ impl FpsTracker {
             })
     }
 
-    pub fn snapshot(&self, now: Instant) -> FpsSnapshot {
-        let Some(chain) = self.active_chain() else {
+    pub fn snapshot(&self, now: Instant, pid: Option<u32>) -> FpsSnapshot {
+        let Some((chain_pid, chain)) = self.active_chain(pid) else {
             return FpsSnapshot::default();
         };
         if chain.is_empty() {
             return FpsSnapshot::default();
         }
 
+        // If PresentMon stopped producing frames for this PID, report
+        // "unavailable" rather than a fabricated 0 FPS.
         let stale = self
             .last_frame_instant
-            .map(|t| now.saturating_duration_since(t).as_secs_f64() > STALE_FPS_TIMEOUT_SECS)
+            .get(&chain_pid)
+            .map(|t| now.saturating_duration_since(*t).as_secs_f64() > STALE_FPS_TIMEOUT_SECS)
             .unwrap_or(true);
+        if stale {
+            return FpsSnapshot::default();
+        }
 
         let latest_time_s = chain.back().map(|f| f.time_s).unwrap_or(0.0);
 
-        let fps_current = if stale {
-            Some(0.0)
-        } else {
-            let mut sum_ms = 0.0;
-            let mut count = 0usize;
-            for f in chain.iter().rev() {
-                if latest_time_s - f.time_s <= CURRENT_FPS_WINDOW_SECS {
-                    sum_ms += f.frametime_ms;
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-            if count > 0 && sum_ms > 0.0 {
-                round1((1000.0 * count as f64 / sum_ms) as f32)
+        let mut sum_ms = 0.0;
+        let mut count = 0usize;
+        for f in chain.iter().rev() {
+            if latest_time_s - f.time_s <= CURRENT_FPS_WINDOW_SECS {
+                sum_ms += f.frametime_ms;
+                count += 1;
             } else {
-                None
+                break;
             }
+        }
+        let fps_current = if count > 0 && sum_ms > 0.0 {
+            round1((1000.0 * count as f64 / sum_ms) as f32)
+        } else {
+            None
         };
 
         let frametimes: Vec<f64> = chain.iter().map(|f| f.frametime_ms).collect();
@@ -680,30 +745,87 @@ pub struct PresentMonRunner {
     child: Option<Child>,
     #[cfg(windows)]
     job_handle: Option<usize>,
-    target_process: String,
     session_name: String,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
     header: Option<PresentMonHeader>,
     tracker: FpsTracker,
+    command_line: Option<String>,
+    last_output_line: Option<String>,
+    stderr_tail: Option<String>,
+    exit_code: Option<i32>,
+    /// Per-PID count of CSV frame rows seen since this runner started.
+    pub present_counts: HashMap<u32, u64>,
+    /// Application names observed per PID (from PresentMon's Application column).
+    pub application_names: HashMap<u32, String>,
+    /// Last PID seen presenting, for diagnostics.
+    pub last_present_pid: Option<u32>,
+    /// Set when the process exited on its own; the service may restart it.
+    pub spawn_failed: bool,
     pub status: FpsCaptureStatus,
     pub status_message: Option<String>,
 }
 
+fn cleanup_legacy_presentmon_sessions() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let query = {
+            let mut cmd = Command::new("logman");
+            cmd.args(["query", "-ets"]);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.output()
+        };
+        let Ok(output) = query else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let Some(name) = line.split_whitespace().next() else {
+                continue;
+            };
+            if !name.starts_with("SmozPresentMon_") {
+                continue;
+            }
+            let mut cmd = Command::new("logman");
+            cmd.args(["stop", name, "-ets"]);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.output();
+        }
+    });
+}
+
 impl PresentMonRunner {
-    pub fn start(target_process: &str) -> Self {
+    pub fn start() -> Self {
         let perms = check_fps_permissions();
-        let session_name = format!("SmozPresentMon_{}", std::process::id());
+        cleanup_legacy_presentmon_sessions();
+        // A stable session name lets `--stop_existing_session` reclaim a
+        // session left behind by a previous crash instead of leaking a new
+        // per-PID ETW session on every launch.
+        let session_name = "SmozPresentMon".to_string();
         let mut runner = Self {
             child: None,
             #[cfg(windows)]
             job_handle: None,
-            target_process: target_process.to_string(),
             session_name,
             stdout_buf: Vec::with_capacity(8192),
             stderr_buf: Vec::with_capacity(2048),
             header: None,
             tracker: FpsTracker::new(),
+            command_line: None,
+            last_output_line: None,
+            stderr_tail: None,
+            exit_code: None,
+            present_counts: HashMap::new(),
+            application_names: HashMap::new(),
+            last_present_pid: None,
+            spawn_failed: false,
             status: FpsCaptureStatus::Ok,
             status_message: None,
         };
@@ -723,23 +845,34 @@ impl PresentMonRunner {
             return runner;
         };
 
+        // Intentionally NO --process_name filter: launchers/stubs often start
+        // the real game as a child process, which a name filter would miss.
+        // We parse ProcessID from the CSV and attribute frames ourselves.
+        // `--terminate_on_proc_exit` is omitted because it needs a target
+        // filter; the service owns the lifecycle and stops us explicitly.
         let mut cmd = Command::new(&bin_path);
         cmd.args([
-            "--process_name",
-            target_process,
             "--output_stdout",
+            "--v2_metrics",
+            // Emit CPUStartTime in milliseconds rather than raw QPC ticks so
+            // window math does not depend on the QPC frequency.
+            "--qpc_time_ms",
             "--no_console_stats",
             "--no_track_input",
             "--no_track_gpu",
             "--no_track_display",
-            "--terminate_on_proc_exit",
             "--session_name",
             &runner.session_name,
             "--stop_existing_session",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        ]);
+        runner.command_line = Some(format!(
+            "{} --output_stdout --v2_metrics --qpc_time_ms --no_console_stats --no_track_input --no_track_gpu --no_track_display --session_name {} --stop_existing_session",
+            bin_path.to_string_lossy(),
+            runner.session_name
+        ));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         {
@@ -769,14 +902,64 @@ impl PresentMonRunner {
                 let (status, msg) = classify_presentmon_spawn_error(&err);
                 runner.status = status;
                 runner.status_message = Some(msg);
+                runner.spawn_failed = true;
             }
         }
 
         runner
     }
 
-    pub fn target_process(&self) -> &str {
-        &self.target_process
+    pub fn is_running(&self) -> bool {
+        self.child.is_some()
+    }
+
+    /// PIDs that presented a frame within `max_age`.
+    pub fn recent_pids(&self, now: Instant, max_age: Duration) -> HashSet<u32> {
+        self.tracker.recent_pids(now, max_age)
+    }
+
+    /// Recent frame counts per PID within `max_age`.
+    pub fn recent_frame_counts(&self, now: Instant, max_age: Duration) -> HashMap<u32, usize> {
+        self.tracker.recent_frame_counts(now, max_age)
+    }
+
+    /// True when the process has exited and should be restarted (e.g. another
+    /// ETW session was stopped, or the sidecar died) while a game is running.
+    pub fn needs_restart(&self) -> bool {
+        self.child.is_none()
+            && !self.spawn_failed
+            && matches!(self.status, FpsCaptureStatus::Ok | FpsCaptureStatus::Failed)
+    }
+
+    pub fn diagnostics(
+        &self,
+        perms: FpsPermissionState,
+        requires_sign_out: bool,
+    ) -> PresentMonDiagnostic {
+        let path = resolve_presentmon_path();
+        PresentMonDiagnostic {
+            bundled: path.is_some(),
+            path: path.map(|p| p.to_string_lossy().to_string()),
+            running: self.child.is_some(),
+            command: self.command_line.clone(),
+            last_output_line: self.last_output_line.clone(),
+            stderr: self.stderr_line(),
+            exit_code: self.exit_code,
+            status: self.status,
+            status_message: self.status_message.clone(),
+            etw_permission_ok: perms.can_capture(),
+            in_perf_log_users: perms.in_perf_log_users,
+            is_elevated: perms.is_elevated,
+            requires_sign_out,
+        }
+    }
+
+    /// The most recent non-empty stderr line (used to surface AV/ETW errors).
+    pub fn stderr_line(&self) -> Option<String> {
+        self.stderr_tail
+            .as_deref()
+            .and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()))
+            .map(|line| line.trim().to_string())
     }
 
     /// Non-blockingly drains PresentMon stdout & stderr and updates FPS state.
@@ -797,6 +980,7 @@ impl PresentMonRunner {
 
         if !self.stderr_buf.is_empty() {
             let text = String::from_utf8_lossy(&self.stderr_buf).to_string();
+            self.stderr_tail = Some(text.trim().to_string());
             if let Some((status, msg)) = classify_presentmon_stderr(&text) {
                 self.status = status;
                 self.status_message = Some(msg);
@@ -814,6 +998,7 @@ impl PresentMonRunner {
             if trimmed.is_empty() {
                 continue;
             }
+            self.last_output_line = Some(trimmed.to_string());
             if self.header.is_none() {
                 if let Some(h) = parse_csv_header(trimmed) {
                     self.header = Some(h);
@@ -822,18 +1007,34 @@ impl PresentMonRunner {
             }
             if let Some(header) = self.header.as_ref() {
                 if let Some(frame) = parse_csv_row(header, trimmed) {
-                    if let (Some(allowed), Some(pid)) = (allowed_pids, frame.pid) {
-                        if !allowed.is_empty() && !allowed.contains(&pid) {
-                            continue;
+                    // Always record present counts per PID, even for processes
+                    // outside the tracked tree, so the service can discover the
+                    // process that is actually presenting.
+                    if let Some(pid) = frame.pid {
+                        self.last_present_pid = Some(pid);
+                        *self.present_counts.entry(pid).or_insert(0) += 1;
+                        if let Some(name) = frame.application.as_ref() {
+                            self.application_names
+                                .entry(pid)
+                                .or_insert_with(|| name.clone());
                         }
                     }
-                    self.tracker.push_frame(frame, now);
+                    // Only frames from a known game PID feed the FPS tracker;
+                    // never mix unrelated applications into the game's stats.
+                    let is_game_frame = match (allowed_pids, frame.pid) {
+                        (Some(allowed), Some(pid)) => !allowed.is_empty() && allowed.contains(&pid),
+                        _ => false,
+                    };
+                    if is_game_frame {
+                        self.tracker.push_frame(frame, now);
+                    }
                 }
             }
         }
 
         // Check if child exited unexpectedly
         if let Ok(Some(exit)) = child.try_wait() {
+            self.exit_code = Some(exit.code().unwrap_or(-1));
             if !exit.success() && self.status == FpsCaptureStatus::Ok {
                 self.status = FpsCaptureStatus::Failed;
                 self.status_message = Some(format!("PresentMon exited unexpectedly ({exit})."));
@@ -841,7 +1042,16 @@ impl PresentMonRunner {
             self.child = None;
         }
 
-        self.tracker.snapshot(now)
+        self.tracker.snapshot(now, None)
+    }
+
+    /// Snapshot FPS for a specific presenting PID. Returns an empty snapshot
+    /// when that PID has produced no recent frames.
+    pub fn snapshot_for(&self, pid: Option<u32>, now: Instant) -> FpsSnapshot {
+        match pid {
+            Some(pid) => self.tracker.snapshot(now, Some(pid)),
+            None => FpsSnapshot::default(),
+        }
     }
 
     pub fn stop(&mut self) {
@@ -888,7 +1098,8 @@ mod tests {
 
         let v2_header = "\u{feff}Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,CPUStartTime,FrameTime,CPUBusy,CPUWait";
         let h2 = parse_csv_header(v2_header).expect("v2 header");
-        let row2 = "Game.exe,5678,0x00000222,D3D12,0,0,0,Composed: Flip,42.5,16.6667,4.2,12.4";
+        // CPUStartTime is emitted in milliseconds (--qpc_time_ms): 42500 ms = 42.5 s.
+        let row2 = "Game.exe,5678,0x00000222,D3D12,0,0,0,Composed: Flip,42500.0,16.6667,4.2,12.4";
         let f2 = parse_csv_row(&h2, row2).expect("v2 row");
         assert_eq!(f2.pid, Some(5678));
         assert_eq!(f2.time_s, Some(42.5));
@@ -936,6 +1147,7 @@ mod tests {
             tracker.push_frame(
                 ParsedFrame {
                     pid: Some(100),
+                    application: Some("Game.exe".into()),
                     swapchain: "0xAUX".into(),
                     dropped: false,
                     time_s: Some(i as f64 * 0.5),
@@ -950,6 +1162,7 @@ mod tests {
             tracker.push_frame(
                 ParsedFrame {
                     pid: Some(100),
+                    application: Some("Game.exe".into()),
                     swapchain: "0xMAIN".into(),
                     dropped: false,
                     time_s: Some(i as f64 * 0.01),
@@ -959,7 +1172,7 @@ mod tests {
             );
         }
 
-        let snap = tracker.snapshot(base + Duration::from_millis(1500));
+        let snap = tracker.snapshot(base + Duration::from_millis(1500), None);
         assert_eq!(snap.fps_current, Some(100.0));
         assert_eq!(snap.fps_avg, Some(100.0));
         assert_eq!(snap.fps_1_low, Some(100.0));
@@ -970,9 +1183,52 @@ mod tests {
             .iter()
             .all(|&ft| (ft - 10.0).abs() < 0.01));
 
-        // Stale timeout sets current FPS to 0 while keeping rolling window
-        let stale_snap = tracker.snapshot(base + Duration::from_secs(5));
-        assert_eq!(stale_snap.fps_current, Some(0.0));
+        // Stale timeout reports "unavailable" instead of a fabricated 0 FPS
+        let stale_snap = tracker.snapshot(base + Duration::from_secs(5), None);
+        assert_eq!(stale_snap.fps_current, None);
+    }
+
+    #[test]
+    fn tracker_isolates_fps_per_process_for_unfiltered_capture() {
+        let mut tracker = FpsTracker::new();
+        let base = Instant::now();
+
+        // A noisy browser compositor at 30 FPS must not contaminate the game.
+        for i in 0..60 {
+            tracker.push_frame(
+                ParsedFrame {
+                    pid: Some(500),
+                    application: Some("browser.exe".into()),
+                    swapchain: "0xB".into(),
+                    dropped: false,
+                    time_s: Some(i as f64 / 30.0),
+                    frametime_ms: 33.333,
+                },
+                base + Duration::from_millis(i * 33),
+            );
+        }
+        // The game presents at 120 FPS.
+        for i in 0..120 {
+            tracker.push_frame(
+                ParsedFrame {
+                    pid: Some(100),
+                    application: Some("Game.exe".into()),
+                    swapchain: "0xG".into(),
+                    dropped: false,
+                    time_s: Some(i as f64 / 120.0),
+                    frametime_ms: 8.333,
+                },
+                base + Duration::from_millis(i * 8),
+            );
+        }
+
+        let now = base + Duration::from_millis(1000);
+        let game = tracker.snapshot(now, Some(100));
+        assert_eq!(game.fps_current, Some(120.0));
+        let browser = tracker.snapshot(now, Some(500));
+        assert_eq!(browser.fps_current, Some(30.0));
+        // No frames for an untracked PID -> unavailable, not another app's FPS.
+        assert_eq!(tracker.snapshot(now, Some(999)).fps_current, None);
     }
 
     #[test]

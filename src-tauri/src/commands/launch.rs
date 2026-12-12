@@ -29,7 +29,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn parse_args(input: &str) -> Vec<String> {
+pub(crate) fn parse_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -449,6 +449,11 @@ fn kill_tracked(track: &TrackedGame) {
             to_kill.push(*pid);
         }
     }
+    for pid in &track.game_pids {
+        if !to_kill.contains(pid) {
+            to_kill.push(*pid);
+        }
+    }
     if let Some(r) = track.root_pid {
         for pid in snap.keys() {
             if is_descendant(*pid, r, &snap) && !to_kill.contains(pid) {
@@ -605,8 +610,11 @@ pub fn launch_game(
                 started_at: session.started_at.clone(),
                 last_heartbeat: Instant::now(),
                 game_seen: false,
+                watch_seen: false,
                 last_game_seen: Instant::now(),
                 tracked_pids: tracked,
+                game_pids: HashSet::new(),
+                game_primary_pid: None,
             },
         );
 
@@ -686,6 +694,7 @@ pub fn start_monitor(app: AppHandle) {
             Err(_) => continue,
         };
         if ids.is_empty() {
+            // No active games - clean up PresentMon and ETW sessions
             app.state::<crate::metrics::MetricsService>()
                 .sync_lifecycle(&app);
             continue;
@@ -711,72 +720,123 @@ pub fn start_monitor(app: AppHandle) {
                     if let Some(t) = m.get_mut(&id) {
                         t.tracked_pids.insert(pid);
                         t.game_seen = true;
+                        t.watch_seen = true;
                         t.last_game_seen = Instant::now();
                     }
                 }
             }
 
-            let mut grace_expired = false;
-            if !alive && track.watch_process.is_some() && track.game_seen {
-                // The watched game process exited. Short grace so the launcher
-                // can restart it, then end even if the launcher stays open.
-                if track.last_game_seen.elapsed() >= Duration::from_secs(6) {
-                    verdict = Some("watch-exited");
-                } else {
-                    alive = true;
-                }
-            } else if !alive {
-                // 2) Job Object
-                let job_active = track
-                    .job_handle
-                    .map(|j| job_active_processes(j))
-                    .unwrap_or(None);
-                #[cfg(windows)]
-                if let Some(n) = job_active {
-                    if n > 0 {
-                        alive = true;
-                    } else {
-                        verdict = Some("job-empty");
-                    }
-                }
-                #[cfg(not(windows))]
-                let _ = job_active;
-                // If job says 0 but root tree / watch says alive, trust those (handled below)
-                if !alive && verdict.is_none() && track.job_handle.is_some() {
-                    // job query failed -> fall through to tree check
-                }
-
-                // 3) Root process tree
-                if !alive && root_tree_alive(&track, &snap) {
-                    alive = true;
-                }
-
-                // 4) Fallback: folder / exe / watch re-attach within grace window
-                if !alive {
-                    if let Some(pid) = install_folder_process(&track, &snap) {
+            // 2) Real game process tree discovered by the metrics service.
+            // This is the authority for launcher games: a launcher may stay
+            // open after the game closes, so it must not keep the session alive.
+            let mut game_pids_handled = false;
+            if track.watch_process.is_none() {
+                if let Some(primary) = track.game_primary_pid {
+                    if snap.contains_key(&primary) {
+                        game_pids_handled = true;
                         alive = true;
                         if let Ok(mut m) = state.running.lock() {
                             if let Some(t) = m.get_mut(&id) {
-                                t.tracked_pids.insert(pid);
-                                t.last_heartbeat = Instant::now();
+                                t.game_seen = true;
+                                t.last_game_seen = Instant::now();
+                                t.tracked_pids.extend(track.game_pids.iter().copied());
                             }
                         }
-                        eprintln!(
-                            "[session] fallback re-attach game={id} pid={pid} (folder={})",
-                            track.install_folder
-                        );
-                    } else if track.last_heartbeat.elapsed() >= Duration::from_secs(60) {
-                        grace_expired = true;
-                        verdict = Some(if track.watch_process.is_some() {
-                            "watch-gone+grace"
-                        } else if track.job_handle.is_some() {
-                            "job-empty+grace"
-                        } else {
-                            "tree-gone+grace"
-                        });
+                    } else if Some(primary) == track.root_pid {
+                        // The launcher root exited as part of the handoff to
+                        // the real game. Fall through to the job/tree checks so
+                        // the new game process gets time to open its window.
                     } else {
-                        // Within 60s grace: keep session alive, do not end yet.
+                        game_pids_handled = true;
+                        if track.last_game_seen.elapsed() >= Duration::from_secs(6) {
+                            verdict = Some("game-exited");
+                        } else {
+                            alive = true;
+                        }
+                    }
+                } else if !track.game_pids.is_empty() {
+                    // Fallback until the service has chosen a primary PID.
+                    game_pids_handled = true;
+                    if track.game_pids.iter().any(|pid| snap.contains_key(pid)) {
                         alive = true;
+                        if let Ok(mut m) = state.running.lock() {
+                            if let Some(t) = m.get_mut(&id) {
+                                t.game_seen = true;
+                                t.last_game_seen = Instant::now();
+                                t.tracked_pids.extend(track.game_pids.iter().copied());
+                            }
+                        }
+                    } else if track.last_game_seen.elapsed() >= Duration::from_secs(6) {
+                        verdict = Some("game-exited");
+                    } else {
+                        alive = true;
+                    }
+                }
+            }
+
+            let mut grace_expired = false;
+            if !game_pids_handled {
+                if !alive && track.watch_process.is_some() && track.game_seen && track.watch_seen {
+                    // The watched game process exited. Short grace so the launcher
+                    // can restart it, then end even if the launcher stays open.
+                    if track.last_game_seen.elapsed() >= Duration::from_secs(6) {
+                        verdict = Some("watch-exited");
+                    } else {
+                        alive = true;
+                    }
+                } else if !alive {
+                    // 3) Job Object
+                    let job_active = track
+                        .job_handle
+                        .map(|j| job_active_processes(j))
+                        .unwrap_or(None);
+                    #[cfg(windows)]
+                    if let Some(n) = job_active {
+                        if n > 0 {
+                            alive = true;
+                        } else {
+                            verdict = Some("job-empty");
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = job_active;
+                    // If job says 0 but root tree / watch says alive, trust those (handled below)
+                    if !alive && verdict.is_none() && track.job_handle.is_some() {
+                        // job query failed -> fall through to tree check
+                    }
+
+                    // 4) Root process tree
+                    if !alive && root_tree_alive(&track, &snap) {
+                        alive = true;
+                    }
+
+                    // 5) Fallback: folder / exe / watch re-attach within grace window
+                    if !alive {
+                        if let Some(pid) = install_folder_process(&track, &snap) {
+                            alive = true;
+                            if let Ok(mut m) = state.running.lock() {
+                                if let Some(t) = m.get_mut(&id) {
+                                    t.tracked_pids.insert(pid);
+                                    t.last_heartbeat = Instant::now();
+                                }
+                            }
+                            eprintln!(
+                                "[session] fallback re-attach game={id} pid={pid} (folder={})",
+                                track.install_folder
+                            );
+                        } else if track.last_heartbeat.elapsed() >= Duration::from_secs(60) {
+                            grace_expired = true;
+                            verdict = Some(if track.watch_process.is_some() {
+                                "watch-gone+grace"
+                            } else if track.job_handle.is_some() {
+                                "job-empty+grace"
+                            } else {
+                                "tree-gone+grace"
+                            });
+                        } else {
+                            // Within 60s grace: keep session alive, do not end yet.
+                            alive = true;
+                        }
                     }
                 }
             }

@@ -1,0 +1,460 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, OptionalExtension, Row};
+use tauri::{AppHandle, Manager, State};
+
+use crate::db;
+use crate::db::models::{WorkApp, WorkAppInput};
+use crate::state::AppState;
+
+const COLUMNS: &str = "id, name, exe_path, args, icon_path, added_at, last_launched";
+
+fn map_app(row: &Row<'_>) -> rusqlite::Result<WorkApp> {
+    Ok(WorkApp {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        exe_path: row.get("exe_path")?,
+        args: row.get("args")?,
+        icon_path: row.get("icon_path")?,
+        added_at: row.get("added_at")?,
+        last_launched: row.get("last_launched")?,
+        launch_effect: row.get::<_, Option<String>>("launch_effect")?,
+    })
+}
+
+fn icon_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Could not find the app data folder: {e}"))?;
+    let dir = base.join("app_icons");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create app_icons: {e}"))?;
+    Ok(dir)
+}
+
+fn is_managed_icon(app: &AppHandle, path: &str) -> bool {
+    icon_dir(app)
+        .map(|dir| Path::new(path).parent() == Some(dir.as_path()))
+        .unwrap_or(false)
+}
+
+fn save_icon(app: &AppHandle, bytes: &[u8]) -> Result<String, String> {
+    let path = icon_dir(app)?.join(format!("{}.png", uuid::Uuid::new_v4()));
+    std::fs::write(&path, bytes).map_err(|e| format!("Could not save the app icon: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn remove_icon(app: &AppHandle, path: Option<&str>) {
+    if let Some(path) = path.filter(|value| is_managed_icon(app, value)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn accept_input_icon(app: &AppHandle, input: &WorkAppInput) -> Option<String> {
+    input
+        .icon_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && Path::new(value).is_file())
+        .filter(|value| is_managed_icon(app, value))
+        .map(str::to_string)
+}
+
+fn extract_icon_to_file(app: &AppHandle, exe_path: &str) -> Result<String, String> {
+    let bytes = extract_icon_png_bytes(Path::new(exe_path))?;
+    save_icon(app, &bytes)
+}
+
+#[tauri::command]
+pub fn list_apps(state: State<'_, AppState>) -> Result<Vec<WorkApp>, String> {
+    let conn = db::lock_mutex(&state.db)?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM apps
+             ORDER BY COALESCE(last_launched, added_at) DESC, name COLLATE NOCASE ASC"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], map_app).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_app(
+    input: WorkAppInput,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkApp, String> {
+    let name = input.name.trim().to_string();
+    let exe_path = input.exe_path.trim().to_string();
+    if name.is_empty() {
+        return Err("Enter an app name.".into());
+    }
+    if exe_path.is_empty() {
+        return Err("Choose an executable file.".into());
+    }
+
+    let icon_path = accept_input_icon(&app, &input)
+        .or_else(|| extract_icon_to_file(&app, &exe_path).ok());
+
+    let launch_effect = input.launch_effect.unwrap_or_else(|| "full".into());
+
+    let app_entry = WorkApp {
+        id: db::new_id(),
+        name,
+        exe_path,
+        args: input.args.unwrap_or_default(),
+        icon_path,
+        launch_effect: Some(launch_effect),
+        added_at: db::now(),
+        last_launched: None,
+    };
+
+    let conn = db::lock_mutex(&state.db)?;
+    conn.execute(
+        "INSERT INTO apps (id, name, exe_path, args, icon_path, launch_effect, added_at, last_launched)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            app_entry.id,
+            app_entry.name,
+            app_entry.exe_path,
+            app_entry.args,
+            app_entry.icon_path,
+            app_entry.launch_effect,
+            app_entry.added_at,
+            app_entry.last_launched,
+        ],
+    )
+    .map_err(|e| format!("Could not save the app: {e}"))?;
+
+    Ok(app_entry)
+}
+
+#[tauri::command]
+pub fn update_app(
+    id: String,
+    input: WorkAppInput,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkApp, String> {
+    let name = input.name.trim().to_string();
+    let exe_path = input.exe_path.trim().to_string();
+    if name.is_empty() {
+        return Err("Enter an app name.".into());
+    }
+    if exe_path.is_empty() {
+        return Err("Choose an executable file.".into());
+    }
+
+    let conn = db::lock_mutex(&state.db)?;
+    let existing: Option<WorkApp> = conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM apps WHERE id = ?1"),
+            params![id],
+            map_app,
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let existing = existing.ok_or_else(|| "That app no longer exists.".to_string())?;
+
+    let icon_path = accept_input_icon(&app, &input).or_else(|| {
+        if exe_path != existing.exe_path {
+            extract_icon_to_file(&app, &exe_path).ok()
+        } else {
+            existing.icon_path.clone()
+        }
+    });
+
+    let app_entry = WorkApp {
+        id: id.clone(),
+        name,
+        exe_path,
+        args: input.args.unwrap_or_default(),
+        icon_path,
+        launch_effect: Some("full".into()),
+        added_at: existing.added_at,
+        last_launched: existing.last_launched,
+    };
+
+    conn.execute(
+        "UPDATE apps SET name = ?2, exe_path = ?3, args = ?4, icon_path = ?5, launch_effect = ?6 WHERE id = ?1",
+        params![
+            id,
+            app_entry.name,
+            app_entry.exe_path,
+            app_entry.args,
+            app_entry.icon_path,
+            "full",
+        ],
+    )
+    .map_err(|e| format!("Could not update the app: {e}"))?;
+    drop(conn);
+
+    if existing.icon_path != app_entry.icon_path {
+        remove_icon(&app, existing.icon_path.as_deref());
+    }
+
+    Ok(app_entry)
+}
+
+#[tauri::command]
+pub fn delete_app(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let conn = db::lock_mutex(&state.db)?;
+    let icon_path: Option<String> = conn
+        .query_row(
+            "SELECT icon_path FROM apps WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "That app no longer exists.".to_string())?;
+
+    conn.execute("DELETE FROM apps WHERE id = ?1", params![id])
+        .map_err(|e| format!("Could not remove the app: {e}"))?;
+    drop(conn);
+
+    remove_icon(&app, icon_path.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn launch_app(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let conn = db::lock_mutex(&state.db)?;
+    let entry: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT name, exe_path, args FROM apps WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    drop(conn);
+
+    let (name, exe_path, args) =
+        entry.ok_or_else(|| "That app no longer exists.".to_string())?;
+    if !Path::new(&exe_path).is_file() {
+        return Err(format!(
+            "{name} could not be found at {exe_path}. Edit the app and choose the executable again."
+        ));
+    }
+
+    let dir = Path::new(&exe_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("C:\\"));
+    match std::process::Command::new(&exe_path)
+        .args(crate::commands::launch::parse_args(&args))
+        .current_dir(dir)
+        .spawn()
+    {
+        Ok(_) => {}
+        Err(error) if error.raw_os_error() == Some(740) => {
+            return Err(format!(
+                "{name} requires administrator permission. Start SMOZ Launcher as administrator to open it."
+            ));
+        }
+        Err(error) => return Err(format!("Could not start {name}: {error}")),
+    }
+
+    let conn = db::lock_mutex(&state.db)?;
+    conn.execute(
+        "UPDATE apps SET last_launched = ?2 WHERE id = ?1",
+        params![id, db::now()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn extract_app_icon(exe_path: String, app: AppHandle) -> Result<String, String> {
+    let exe_path = exe_path.trim();
+    if exe_path.is_empty() || !Path::new(exe_path).is_file() {
+        return Err("Choose an executable file first.".into());
+    }
+    extract_icon_to_file(&app, exe_path)
+}
+
+#[cfg(windows)]
+fn extract_icon_png_bytes(exe: &Path) -> Result<Vec<u8>, String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
+    };
+
+    struct Cleanup {
+        icon: HICON,
+        color: HBITMAP,
+        mask: HBITMAP,
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.color.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.color.0));
+                }
+                if !self.mask.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.mask.0));
+                }
+                let _ = DestroyIcon(self.icon);
+            }
+        }
+    }
+
+    let path = exe.to_string_lossy();
+    if path.trim().is_empty() {
+        return Err("Choose an executable file first.".into());
+    }
+
+    let mut file = [0u16; 260];
+    let encoded: Vec<u16> = path.encode_utf16().take(259).collect();
+    file[..encoded.len()].copy_from_slice(&encoded);
+
+    let mut icons = [HICON::default()];
+    let count = unsafe { PrivateExtractIconsW(&file, 0, 256, 256, Some(&mut icons), None, 0) };
+    if count == 0 || icons[0].is_invalid() {
+        return Err("No icon found in that executable.".into());
+    }
+
+    let result = (|| -> Result<Vec<u8>, String> {
+        let mut _cleanup = Cleanup {
+            icon: icons[0],
+            color: HBITMAP::default(),
+            mask: HBITMAP::default(),
+        };
+
+        let mut info = ICONINFO::default();
+        unsafe { GetIconInfo(icons[0], &mut info) }
+            .map_err(|e| format!("Could not read the icon: {e}"))?;
+        _cleanup.color = info.hbmColor;
+        _cleanup.mask = info.hbmMask;
+        let color = info.hbmColor;
+        let mask = info.hbmMask;
+
+        (|| -> Result<Vec<u8>, String> {
+            if color.is_invalid() {
+                return Err("The icon has no color bitmap.".into());
+            }
+
+            let mut bitmap = BITMAP::default();
+            let got = unsafe {
+                GetObjectW(
+                    HGDIOBJ(color.0),
+                    size_of::<BITMAP>() as i32,
+                    Some(&mut bitmap as *mut _ as *mut c_void),
+                )
+            };
+            if got == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 {
+                return Err("Could not measure the icon.".into());
+            }
+            let width = bitmap.bmWidth as u32;
+            let height = bitmap.bmHeight as u32;
+
+            let hdc = unsafe { CreateCompatibleDC(None) };
+            if hdc.is_invalid() {
+                return Err("Could not prepare the icon for saving.".into());
+            }
+
+            let pixels_result = (|| -> Result<Vec<u8>, String> {
+                let mut bmi = BITMAPINFO::default();
+                bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = width as i32;
+                bmi.bmiHeader.biHeight = -(height as i32);
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB.0;
+
+                let mut pixels = vec![0u8; (width * height * 4) as usize];
+                let lines = unsafe {
+                    GetDIBits(
+                        hdc,
+                        color,
+                        0,
+                        height,
+                        Some(pixels.as_mut_ptr() as *mut c_void),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                };
+                if lines == 0 {
+                    return Err("Could not read the icon pixels.".into());
+                }
+
+                if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+                    if mask.is_invalid() {
+                        for pixel in pixels.chunks_exact_mut(4) {
+                            pixel[3] = 255;
+                        }
+                    } else {
+                        let mut mask_bmi = bmi;
+                        mask_bmi.bmiHeader.biBitCount = 32;
+                        mask_bmi.bmiHeader.biHeight = -(height as i32);
+                        let mut mask_pixels = vec![0u8; (width * height * 4) as usize];
+                        let mask_lines = unsafe {
+                            GetDIBits(
+                                hdc,
+                                mask,
+                                0,
+                                height,
+                                Some(mask_pixels.as_mut_ptr() as *mut c_void),
+                                &mut mask_bmi,
+                                DIB_RGB_COLORS,
+                            )
+                        };
+                        if mask_lines == 0 {
+                            for pixel in pixels.chunks_exact_mut(4) {
+                                pixel[3] = 255;
+                            }
+                        } else {
+                            for (pixel, mask_pixel) in pixels
+                                .chunks_exact_mut(4)
+                                .zip(mask_pixels.chunks_exact(4))
+                            {
+                                pixel[3] = if mask_pixel[0] == 0 { 255 } else { 0 };
+                            }
+                        }
+                    }
+                }
+
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+
+                let mut png = Vec::new();
+                {
+                    let mut encoder = png::Encoder::new(&mut png, width, height);
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    let mut writer = encoder
+                        .write_header()
+                        .map_err(|e| format!("Could not encode the icon: {e}"))?;
+                    writer
+                        .write_image_data(&pixels)
+                        .map_err(|e| format!("Could not encode the icon: {e}"))?;
+                    writer
+                        .finish()
+                        .map_err(|e| format!("Could not encode the icon: {e}"))?;
+                }
+                Ok(png)
+            })();
+
+            unsafe {
+                let _ = DeleteDC(hdc);
+            }
+            pixels_result
+        })()
+    })();
+
+    result
+}
+
+#[cfg(not(windows))]
+fn extract_icon_png_bytes(_exe: &Path) -> Result<Vec<u8>, String> {
+    Err("App icon extraction is only supported on Windows.".into())
+}

@@ -3506,11 +3506,12 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smoz-launcher"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "nvml-wrapper",
+ "png",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

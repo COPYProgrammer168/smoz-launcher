@@ -18,6 +18,7 @@
         "height": 800,
         "minWidth": 1000,
         "minHeight": 640,
+        "center": true,
         "decorations": false,
         "minimizable": true,
         "maximizable": true,

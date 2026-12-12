@@ -6,27 +6,31 @@
     <title>SMOZ Overlay</title>
   </head>
   <body>
-    <div id="overlay-root" aria-live="polite">
-      <div class="hud-corners" aria-hidden="true"></div>
-      <header class="overlay-head">
-        <span class="brand"><span class="live-dot"></span>SMOZ</span>
-        <span id="mode" class="mode">STANDBY</span>
-      </header>
-      <div class="metric-grid">
-        <div class="metric metric-fps">
-          <span class="metric-label">FPS</span>
-          <strong id="fps" class="metric-value">--</strong>
+    <div id="overlay-stage">
+      <canvas id="fx-canvas" aria-hidden="true"></canvas>
+      <div id="border-flash" aria-hidden="true"></div>
+      <div id="overlay-root" aria-live="polite">
+        <div class="hud-corners" aria-hidden="true"></div>
+        <header class="overlay-head">
+          <span class="brand"><span class="live-dot"></span>SMOZ</span>
+          <span id="mode" class="mode">STANDBY</span>
+        </header>
+        <div class="metric-grid">
+          <div class="metric metric-fps">
+            <span class="metric-label">FPS</span>
+            <strong id="fps" class="metric-value">N/A</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">CPU</span>
+            <strong id="cpu" class="metric-value">--</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">GPU</span>
+            <strong id="gpu" class="metric-value">--</strong>
+          </div>
         </div>
-        <div class="metric">
-          <span class="metric-label">CPU</span>
-          <strong id="cpu" class="metric-value">--</strong>
-        </div>
-        <div class="metric">
-          <span class="metric-label">GPU</span>
-          <strong id="gpu" class="metric-value">--</strong>
-        </div>
+        <div id="toast" class="toast" role="status"></div>
       </div>
-      <div id="toast" class="toast" role="status"></div>
     </div>
     <script type="module" src="/src/overlay/main.ts"></script>
   </body>

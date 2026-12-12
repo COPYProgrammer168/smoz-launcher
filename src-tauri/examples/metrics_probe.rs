@@ -65,7 +65,10 @@ fn main() {
         last_heartbeat: Instant::now(),
         game_seen: true,
         last_game_seen: Instant::now(),
+        watch_seen: false,
         tracked_pids,
+        game_pids: HashSet::new(),
+        game_primary_pid: None,
     };
 
     let perms = check_fps_permissions();
@@ -76,7 +79,7 @@ fn main() {
 
     let mut sys_sampler = SystemSampler::new();
     let mut gpu_sampler = GpuSampler::new();
-    let mut presentmon = PresentMonRunner::start(&target_proc_name);
+    let mut presentmon = PresentMonRunner::start();
 
     // Measure the probe's own CPU overhead via sysinfo (after refreshing CPU list)
     // and Win32 GetProcessTimes for exact Task-Manager-equivalent CPU%.
@@ -125,7 +128,16 @@ fn main() {
             } else {
                 Some(&game_pids)
             };
-            let fps = presentmon.poll(allowed, now);
+            let _ = presentmon.poll(allowed, now);
+            // Attribute FPS to the game process PresentMon shows the most
+            // presents for inside the tracked tree.
+            let chosen_pid = presentmon
+                .present_counts
+                .iter()
+                .filter(|(pid, _)| game_pids.contains(*pid))
+                .max_by_key(|(_, count)| **count)
+                .map(|(pid, _)| *pid);
+            let fps = presentmon.snapshot_for(chosen_pid, now);
 
             if let Some(s) = self_sys.as_mut() {
                 s.refresh_processes_specifics(

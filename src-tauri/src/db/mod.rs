@@ -43,7 +43,60 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
+
+        let has_launch_effect: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name = 'launch_effect'",
+                [],
+                |row| row.get::<_, i64>(0).map(|count| count > 0),
+            )
+            .unwrap();
+        assert!(has_launch_effect);
+    }
+
+    #[test]
+    fn migration_005_repairs_legacy_apps_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Simulate a database created before launch_effect was added to migration 004.
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at TEXT NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at)
+                 VALUES (1, 'legacy'), (2, 'legacy'), (3, 'legacy'), (4, 'legacy');
+             CREATE TABLE apps (
+                 id            TEXT PRIMARY KEY NOT NULL,
+                 name          TEXT NOT NULL,
+                 exe_path      TEXT NOT NULL,
+                 args          TEXT NOT NULL DEFAULT '',
+                 icon_path     TEXT,
+                 added_at      TEXT NOT NULL,
+                 last_launched TEXT
+             );",
+        )
+        .unwrap();
+
+        migrations::run(&mut conn).unwrap();
+
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 5);
+
+        let has_launch_effect: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name = 'launch_effect'",
+                [],
+                |row| row.get::<_, i64>(0).map(|count| count > 0),
+            )
+            .unwrap();
+        assert!(has_launch_effect);
     }
 
     #[test]

@@ -1,6 +1,11 @@
 :root {
   color-scheme: dark;
   font-family: "Rajdhani", sans-serif;
+  /* Background alpha only. 1 = fully opaque, 0 = fully transparent. */
+  --overlay-bg-alpha: 0.82;
+  /* Overlay scale: fonts, paddings, borders, radius, gaps, the FX margin and
+     the flash border all derive from it. 1 = 100%. */
+  --s: 1;
 }
 
 html,
@@ -18,51 +23,107 @@ body {
   display: inline-block;
 }
 
-#overlay-root {
+/* The stage reserves the transparent FX margin around the HUD. The margin
+   scales with --s so the bolts hug the frame at every scale. */
+#overlay-stage {
   position: relative;
   width: max-content;
-  min-width: 288px;
+  padding: calc(36px * var(--s));
   box-sizing: border-box;
-  padding: 11px 15px 12px;
+}
+
+#fx-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#border-flash {
+  position: absolute;
+  /* Positioned over the HUD rect; the HUD itself reports its size to JS via
+     getBoundingClientRect, so this stays glued to the frame at any scale. */
+  inset: calc(36px * var(--s));
+  border: calc(1px * var(--s)) solid rgba(255, 212, 121, 0.9);
+  border-radius: calc(12px * var(--s));
+  opacity: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+#overlay-root {
+  position: relative;
+  z-index: 1;
+  width: max-content;
+  min-width: calc(288px * var(--s));
+  box-sizing: border-box;
+  padding: calc(11px * var(--s)) calc(15px * var(--s)) calc(12px * var(--s));
   color: #eef4ff;
-  background:
-    linear-gradient(135deg, rgba(8, 12, 20, 0.94), rgba(12, 17, 28, 0.82)),
-    radial-gradient(circle at 20% 0%, rgba(212, 175, 97, 0.18), transparent 58%);
-  border: 1px solid rgba(226, 193, 122, 0.45);
-  border-radius: 3px;
+  border: calc(1px * var(--s)) solid rgba(226, 193, 122, 0.45);
+  border-radius: calc(12px * var(--s));
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.45),
-    0 10px 34px rgba(0, 0, 0, 0.5),
-    inset 0 0 24px rgba(226, 193, 122, 0.05);
-  backdrop-filter: blur(10px);
+    0 0 0 calc(1px * var(--s)) rgba(0, 0, 0, 0.45),
+    0 calc(10px * var(--s)) calc(34px * var(--s)) rgba(0, 0, 0, 0.5),
+    inset 0 0 calc(24px * var(--s)) rgba(226, 193, 122, 0.05);
+}
+
+/* Background alpha is isolated in its own layer so text, numbers, sparklines,
+   the frame and the FX always render at full opacity. */
+#overlay-root::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background:
+    linear-gradient(
+      135deg,
+      rgba(8, 12, 20, var(--overlay-bg-alpha)),
+      rgba(12, 17, 28, calc(var(--overlay-bg-alpha) * 0.88))
+    ),
+    radial-gradient(
+      circle at 20% 0%,
+      rgba(212, 175, 97, calc(var(--overlay-bg-alpha) * 0.2)),
+      transparent 58%
+    );
+  backdrop-filter: blur(calc(10px * var(--s)));
+}
+
+/* At 0 the background is fully transparent: no blur either. */
+#overlay-root.is-transparent::before {
+  backdrop-filter: none;
 }
 
 #overlay-root::after {
   content: "";
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
+  border-radius: inherit;
   background: repeating-linear-gradient(
     to bottom,
     transparent 0,
-    transparent 3px,
-    rgba(255, 255, 255, 0.012) 4px
+    transparent calc(3px * var(--s)),
+    rgba(255, 255, 255, 0.012) calc(4px * var(--s))
   );
 }
 
 .hud-corners {
   position: absolute;
-  inset: -1px;
+  inset: calc(-1px * var(--s));
   pointer-events: none;
   background:
-    linear-gradient(#e2c17a, #e2c17a) left top / 13px 1px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) left top / 1px 13px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) right top / 13px 1px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) right top / 1px 13px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) left bottom / 13px 1px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) left bottom / 1px 13px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) right bottom / 13px 1px no-repeat,
-    linear-gradient(#e2c17a, #e2c17a) right bottom / 1px 13px no-repeat;
+    linear-gradient(#e2c17a, #e2c17a) left top / calc(13px * var(--s)) calc(1px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) left top / calc(1px * var(--s)) calc(13px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) right top / calc(13px * var(--s)) calc(1px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) right top / calc(1px * var(--s)) calc(13px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) left bottom / calc(13px * var(--s)) calc(1px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) left bottom / calc(1px * var(--s)) calc(13px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) right bottom / calc(13px * var(--s)) calc(1px * var(--s)) no-repeat,
+    linear-gradient(#e2c17a, #e2c17a) right bottom / calc(1px * var(--s)) calc(13px * var(--s)) no-repeat;
 }
 
 .overlay-head {
@@ -71,8 +132,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 18px;
-  font-size: 10px;
+  gap: calc(18px * var(--s));
+  font-size: calc(10px * var(--s));
   font-weight: 600;
   letter-spacing: 0.24em;
   line-height: 1;
@@ -82,24 +143,24 @@ body {
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: calc(7px * var(--s));
   font-family: "Orbitron", sans-serif;
-  font-size: 10px;
+  font-size: calc(10px * var(--s));
   letter-spacing: 0.3em;
 }
 
 .live-dot {
-  width: 6px;
-  height: 6px;
+  width: calc(6px * var(--s));
+  height: calc(6px * var(--s));
   border-radius: 50%;
   background: #e2c17a;
-  box-shadow: 0 0 9px rgba(226, 193, 122, 0.8);
+  box-shadow: 0 0 calc(9px * var(--s)) rgba(226, 193, 122, 0.8);
   animation: pulse 2s ease-in-out infinite;
 }
 
 .mode {
   color: rgba(196, 211, 232, 0.62);
-  font-size: 9px;
+  font-size: calc(9px * var(--s));
   letter-spacing: 0.18em;
 }
 
@@ -109,17 +170,17 @@ body {
   display: flex;
   align-items: stretch;
   gap: 0;
-  margin-top: 8px;
+  margin-top: calc(8px * var(--s));
 }
 
 .metric {
   display: flex;
-  min-width: 72px;
+  min-width: calc(72px * var(--s));
   flex-direction: column;
   justify-content: flex-end;
-  gap: 1px;
-  padding: 0 0 0 13px;
-  border-left: 1px solid rgba(226, 193, 122, 0.16);
+  gap: calc(1px * var(--s));
+  padding: 0 0 0 calc(13px * var(--s));
+  border-left: calc(1px * var(--s)) solid rgba(226, 193, 122, 0.16);
 }
 
 .metric:first-child {
@@ -128,12 +189,12 @@ body {
 }
 
 .metric-fps {
-  min-width: 100px;
+  min-width: calc(100px * var(--s));
 }
 
 .metric-label {
   color: rgba(196, 211, 232, 0.58);
-  font-size: 9px;
+  font-size: calc(9px * var(--s));
   font-weight: 600;
   letter-spacing: 0.24em;
   line-height: 1;
@@ -141,19 +202,19 @@ body {
 
 .metric-value {
   font-family: "Orbitron", sans-serif;
-  font-size: 25px;
+  font-size: calc(25px * var(--s));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
   line-height: 1.08;
   color: #f6f8ff;
-  text-shadow: 0 0 16px rgba(226, 193, 122, 0.14);
+  text-shadow: 0 0 calc(16px * var(--s)) rgba(226, 193, 122, 0.14);
 }
 
 .metric-fps .metric-value {
-  font-size: 31px;
+  font-size: calc(31px * var(--s));
   color: #ffe5a6;
-  text-shadow: 0 0 18px rgba(226, 193, 122, 0.32);
+  text-shadow: 0 0 calc(18px * var(--s)) rgba(226, 193, 122, 0.32);
 }
 
 #overlay-root.is-idle .metric-value {
@@ -170,21 +231,21 @@ body {
 .toast {
   position: absolute;
   z-index: 3;
-  top: 5px;
-  left: 5px;
-  right: 5px;
-  padding: 8px 10px;
-  border: 1px solid rgba(226, 193, 122, 0.28);
-  border-radius: 2px;
+  top: calc(5px * var(--s));
+  left: calc(5px * var(--s));
+  right: calc(5px * var(--s));
+  padding: calc(8px * var(--s)) calc(10px * var(--s));
+  border: calc(1px * var(--s)) solid rgba(226, 193, 122, 0.28);
+  border-radius: calc(2px * var(--s));
   background: rgba(7, 10, 17, 0.96);
   color: #f6dfaa;
-  font-size: 10px;
+  font-size: calc(10px * var(--s));
   font-weight: 600;
   letter-spacing: 0.18em;
   text-align: center;
   text-transform: uppercase;
   opacity: 0;
-  transform: translateY(-4px);
+  transform: translateY(calc(-4px * var(--s)));
   pointer-events: none;
   transition:
     opacity 130ms ease,

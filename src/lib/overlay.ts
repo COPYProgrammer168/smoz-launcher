@@ -11,6 +11,9 @@ export type OverlayAnchor =
   | "bottom_center"
   | "bottom_right";
 
+export type ThunderStyle = "thunder_loop" | "neon_pulse" | "gradient_flow" | "off";
+export type ThunderSpeed = "slow" | "normal" | "fast";
+
 export interface OverlaySettings {
   enabled: boolean;
   autoShow: boolean;
@@ -19,6 +22,12 @@ export interface OverlaySettings {
   anchor: OverlayAnchor;
   offsetX: number;
   offsetY: number;
+  thunderStyle: ThunderStyle;
+  thunderSpeed: ThunderSpeed;
+  backgroundOpacity: number;
+  alwaysAnimate: boolean;
+  lowImpact: boolean;
+  scale: number;
 }
 
 export interface OverlayStatus {

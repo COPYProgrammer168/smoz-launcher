@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod artwork;
 pub mod collections;
 pub mod discord;
@@ -8,5 +9,6 @@ pub mod gpu;
 pub mod launch;
 pub mod metrics;
 pub mod sessions;
+pub mod startup;
 pub mod stats;
 pub mod updater;

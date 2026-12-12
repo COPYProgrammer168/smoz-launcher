@@ -1,6 +1,6 @@
 [package]
 name = "smoz-launcher"
-version = "0.1.5"
+version = "0.1.6"
 description = "SMOZ Launcher"
 authors = ["SMOZ"]
 edition = "2021"
@@ -20,6 +20,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
 base64 = "0.22"
+png = "0.18"
 tauri-plugin-dialog = "2"
 tauri-plugin-store = "2"
 tauri-plugin-updater = "2"

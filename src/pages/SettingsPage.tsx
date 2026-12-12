@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, Archive, Download, Eye, EyeOff, Gamepad2, HardDrive, KeyRound, Monitor, RefreshCw, Upload, Volume2, VolumeX, Zap } from "lucide-react";
+import { AlertTriangle, Archive, Download, Eye, EyeOff, Gamepad2, HardDrive, KeyRound, Monitor, Power, RefreshCw, Upload, Volume2, VolumeX, Zap } from "lucide-react";
 import GlowButton from "../components/GlowButton";
 import Button from "../components/ui/Button";
 import Select from "../components/ui/Select";
@@ -16,7 +16,12 @@ import {
   type OverlaySettings,
   type OverlayStatus,
 } from "../lib/overlay";
-import { db, type UpdateInfo } from "../lib/db";
+import {
+  db,
+  type MetricsDiagnostics,
+  type MetricsStatus,
+  type UpdateInfo,
+} from "../lib/db";
 import { pickBackupFile, pickBackupSave } from "../lib/dialog";
 import {
   getApiKey,
@@ -86,6 +91,60 @@ function OffsetInput({
   );
 }
 
+function formatMetricsDiagnostics(d: MetricsDiagnostics | null): string {
+  if (!d) return "No metrics sample yet. Start a game with the overlay enabled.";
+  const na = (value: string | number | null | undefined) =>
+    value === null || value === undefined || value === "" ? "N/A" : String(value);
+  const processes = d.trackedProcesses.length
+    ? d.trackedProcesses
+        .map(
+          (p) =>
+            `  ${p.isChosen ? ">" : " "} pid=${p.pid} ${p.name} parent=${na(p.parentPid)} root=${p.isRoot} child=${p.isChild} presenting=${p.isPresenting} presents=${p.presentCount}`,
+        )
+        .join("\n")
+    : "  N/A";
+  const counters = d.pdhCounters.length
+    ? d.pdhCounters
+        .filter((c) => c.matchedGame)
+        .map(
+          (c) =>
+            `  pid=${c.pid} luid=0x${c.luidHigh.toString(16)}:${c.luidLow.toString(16)} engine=${c.engineType} raw=${c.rawValue.toFixed(2)} instance=${c.instance}`,
+        )
+        .join("\n")
+    : "  N/A";
+  const adapters = d.adapters.length
+    ? d.adapters
+        .map(
+          (a) =>
+            `  ${a.isActive ? ">" : " "} ${a.name} luid=0x${a.luidHigh.toString(16)}:${a.luidLow.toString(16)} dxgi=${na(a.dxgiIndex)} nvml=${na(a.nvmlIndex)} nvmlName=${na(a.nvmlName)} util=${na(a.nvmlUtilizationPercent)} vram=${na(a.nvmlVramUsedMb)}/${na(a.nvmlVramTotalMb)}MB temp=${na(a.nvmlTemperatureC)}C integrated=${a.isIntegrated}`,
+        )
+        .join("\n")
+    : "  N/A";
+  const pm = d.presentMon;
+  return [
+    `updated: ${d.updatedAt}`,
+    `root: pid=${na(d.rootPid)} ${na(d.rootName)}  target=${na(d.targetProcess)}  chosen: pid=${na(d.chosenPid)} ${na(d.chosenName)}`,
+    `process tree:`,
+    processes,
+    `presentmon: bundled=${pm.bundled} path=${na(pm.path)} running=${pm.running} status=${pm.status} exit=${na(pm.exitCode)} etwOk=${pm.etwPermissionOk} perfLogUsers=${pm.inPerfLogUsers} elevated=${pm.isElevated} requiresSignOut=${pm.requiresSignOut}`,
+    `  command: ${na(pm.command)}`,
+    `  last output: ${na(pm.lastOutputLine)}`,
+    `  stderr: ${na(pm.stderr)}`,
+    `  message: ${na(pm.statusMessage)}`,
+    `pdh collections: ${d.pdhCollections}`,
+    `pdh counters (game):`,
+    counters,
+    `adapters:`,
+    adapters,
+    `raw / displayed:`,
+    `  FPS: ${na(d.fps.raw)} / ${na(d.fps.displayed)}  source=${d.fps.source}`,
+    `  CPU: ${na(d.cpu.raw)} / ${na(d.cpu.displayed)}  source=${d.cpu.source}`,
+    `  CPU(game): ${na(d.cpuGame.raw)} / ${na(d.cpuGame.displayed)}  source=${d.cpuGame.source}`,
+    `  GPU: ${na(d.gpu.raw)} / ${na(d.gpu.displayed)}  source=${d.gpu.source}`,
+    `  GPU(game): ${na(d.gpuGame.raw)} / ${na(d.gpuGame.displayed)}  source=${d.gpuGame.source}`,
+  ].join("\n");
+}
+
 export default function SettingsPage() {
   const [key, setKey] = useState("");
   const [visible, setVisible] = useState(false);
@@ -106,6 +165,13 @@ export default function SettingsPage() {
   const [overlayBusy, setOverlayBusy] = useState(false);
   const [overlayDirty, setOverlayDirty] = useState(false);
   const [overlayMessage, setOverlayMessage] = useState<string | null>(null);
+  const [metricsDiag, setMetricsDiag] = useState<MetricsDiagnostics | null>(null);
+  const [metricsStatus, setMetricsStatus] = useState<MetricsStatus | null>(null);
+  const [fpsSetupBusy, setFpsSetupBusy] = useState(false);
+  const [fpsSetupMessage, setFpsSetupMessage] = useState<string | null>(null);
+  const [startupEnabled, setStartupEnabled] = useState(false);
+  const [startupBusy, setStartupBusy] = useState(false);
+  const [startupMessage, setStartupMessage] = useState<string | null>(null);
   const overlayDirtyRef = useRef(false);
 
   useEffect(() => {
@@ -136,6 +202,48 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const poll = () => {
+      void db
+        .getMetricsDiagnostics()
+        .then((diagnostics) => {
+          if (cancelled) return;
+          setMetricsDiag(diagnostics);
+          console.log("[SMOZ metrics diagnostics]", diagnostics);
+        })
+        .catch(() => {
+          if (!cancelled) setMetricsDiag(null);
+        });
+      void db
+        .getMetricsStatus()
+        .then((status) => {
+          if (!cancelled) setMetricsStatus(status);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const enableFpsCapture = async () => {
+    setFpsSetupBusy(true);
+    setFpsSetupMessage(null);
+    try {
+      const result = await db.enableFpsCapture();
+      setFpsSetupMessage(result.message);
+      setMetricsStatus(await db.getMetricsStatus());
+    } catch (error) {
+      setFpsSetupMessage(String(error));
+    } finally {
+      setFpsSetupBusy(false);
+    }
+  };
+
+  useEffect(() => {
     void getApiKey()
       .then(setKey)
       .catch(() => setStatus("Local settings could not be loaded."));
@@ -146,6 +254,10 @@ export default function SettingsPage() {
       setLaunchSoundState(sound);
       configureLaunchFx(effect, sound);
     });
+    void db
+      .getStartupEnabled()
+      .then(setStartupEnabled)
+      .catch(() => setStartupMessage("Could not read the Windows startup setting."));
   }, []);
 
   const save = async () => {
@@ -171,6 +283,25 @@ export default function SettingsPage() {
       setDiscordStatus(next ? "Discord presence enabled." : "Discord presence disabled.");
     } catch {
       setDiscordStatus("Discord presence could not be changed.");
+    }
+  };
+
+  const toggleStartup = async () => {
+    const next = !startupEnabled;
+    setStartupBusy(true);
+    setStartupMessage(null);
+    try {
+      await db.setStartupEnabled(next);
+      setStartupEnabled(next);
+      setStartupMessage(
+        next
+          ? "SMOZ Launcher will open when you sign in to Windows."
+          : "SMOZ Launcher will no longer open at Windows login.",
+      );
+    } catch (error) {
+      setStartupMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStartupBusy(false);
     }
   };
 
@@ -505,6 +636,155 @@ export default function SettingsPage() {
                     </div>
                   </div>
 
+                  <div className="mt-5 border-t border-[color:var(--border-gold)] pt-4">
+                    <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
+                      <div>
+                        <p className="mb-1.5 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                          Frame animation
+                        </p>
+                        <Select
+                          label="Frame animation"
+                          value={overlayForm.thunderStyle}
+                          onChange={(value) =>
+                            changeOverlay({ thunderStyle: value as OverlaySettings["thunderStyle"] })
+                          }
+                          options={[
+                            { value: "thunder_loop", label: "Thunder loop" },
+                            { value: "neon_pulse", label: "Neon pulse" },
+                            { value: "gradient_flow", label: "Gradient flow" },
+                            { value: "off", label: "Off" },
+                          ]}
+                        />
+                      </div>
+                      <div>
+                        <p className="mb-1.5 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                          Thunder speed
+                        </p>
+                        <Select
+                          label="Thunder speed"
+                          value={overlayForm.thunderSpeed}
+                          onChange={(value) =>
+                            changeOverlay({ thunderSpeed: value as OverlaySettings["thunderSpeed"] })
+                          }
+                          options={[
+                            { value: "slow", label: "Slow" },
+                            { value: "normal", label: "Normal" },
+                            { value: "fast", label: "Fast" },
+                          ]}
+                          disabled={overlayForm.thunderStyle !== "thunder_loop"}
+                        />
+                      </div>
+                      <div className="min-w-[200px] flex-1">
+                        <p className="mb-1.5 flex items-center justify-between font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                          <span>Background opacity</span>
+                          <span className="text-white/80">{overlayForm.backgroundOpacity}%</span>
+                        </p>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={overlayForm.backgroundOpacity}
+                          disabled={overlayBusy}
+                          aria-label="Background opacity"
+                          onChange={(event) =>
+                            changeOverlay({ backgroundOpacity: Number(event.target.value) })
+                          }
+                          className="h-2 w-full cursor-pointer appearance-none rounded-full bg-white/10 accent-[color:var(--accent-soft)]"
+                        />
+                        <p className="mt-1 text-[11px] leading-relaxed text-hud-muted">
+                          Only the glass background. Text, numbers and the frame stay fully opaque.
+                        </p>
+                      </div>
+                      <div className="min-w-[200px] flex-1">
+                        <p className="mb-1.5 flex items-center justify-between font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                          <span>Scale</span>
+                          <span className="text-white/80">{overlayForm.scale}%</span>
+                        </p>
+                        <input
+                          type="range"
+                          min={50}
+                          max={250}
+                          step={1}
+                          value={overlayForm.scale}
+                          disabled={overlayBusy}
+                          aria-label="Overlay scale"
+                          onChange={(event) =>
+                            changeOverlay({ scale: Number(event.target.value) })
+                          }
+                          className="h-2 w-full cursor-pointer appearance-none rounded-full bg-white/10 accent-[color:var(--accent-soft)]"
+                        />
+                        <p className="mt-1 text-[11px] leading-relaxed text-hud-muted">
+                          Controls the size of the entire HUD. 50% = small, 250% = large.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <p className="font-hud text-[11px] uppercase tracking-[0.16em] text-white/80">
+                          Always animate (ignore Windows reduced-motion)
+                        </p>
+                        <p className="mt-1 max-w-lg text-[11px] leading-relaxed text-hud-muted">
+                          Keeps the frame animation running even when Windows requests reduced
+                          motion. Default off; otherwise a static soft glow is shown.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="Always animate"
+                        aria-checked={overlayForm.alwaysAnimate}
+                        onClick={() => changeOverlay({ alwaysAnimate: !overlayForm.alwaysAnimate })}
+                        className={`relative h-7 w-14 shrink-0 rounded-full border transition-colors ${
+                          overlayForm.alwaysAnimate
+                            ? "border-[color:var(--accent-soft)]/60 bg-[color:var(--accent-soft)]/25"
+                            : "border-[color:var(--border-gold)] bg-white/[0.04]"
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full transition-all ${
+                            overlayForm.alwaysAnimate
+                              ? "left-8 bg-[color:var(--accent-soft)]"
+                              : "left-1.5 bg-white/50"
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <p className="font-hud text-[11px] uppercase tracking-[0.16em] text-white/80">
+                          Low impact mode
+                        </p>
+                        <p className="mt-1 max-w-lg text-[11px] leading-relaxed text-hud-muted">
+                          Disables all frame animation to save power. The overlay itself is
+                          unaffected.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="Low impact mode"
+                        aria-checked={overlayForm.lowImpact}
+                        onClick={() => changeOverlay({ lowImpact: !overlayForm.lowImpact })}
+                        className={`relative h-7 w-14 shrink-0 rounded-full border transition-colors ${
+                          overlayForm.lowImpact
+                            ? "border-[color:var(--accent-soft)]/60 bg-[color:var(--accent-soft)]/25"
+                            : "border-[color:var(--border-gold)] bg-white/[0.04]"
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full transition-all ${
+                            overlayForm.lowImpact
+                              ? "left-8 bg-[color:var(--accent-soft)]"
+                              : "left-1.5 bg-white/50"
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="mt-5 flex flex-wrap items-center gap-4">
                     <GlowButton
                       size="sm"
@@ -575,6 +855,63 @@ export default function SettingsPage() {
         </GlassCard>
       </HudFrame>
 
+      <HudFrame label="metrics // diagnostics" className="mt-5">
+        <GlassCard>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="font-hud text-[12px] uppercase tracking-[0.22em] text-[color:var(--accent-soft)]">
+                Metrics diagnostics
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-hud-muted">
+                Live collection state for the in-game overlay. Also logged to the browser console.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {metricsStatus && !metricsStatus.inPerfLogUsers && !metricsStatus.isElevated && (
+                <GlowButton
+                  size="sm"
+                  variant="violet"
+                  disabled={fpsSetupBusy}
+                  onClick={() => void enableFpsCapture()}
+                >
+                  {fpsSetupBusy ? "Requesting..." : "Enable FPS capture"}
+                </GlowButton>
+              )}
+              <GlowButton
+                size="sm"
+                icon={<RefreshCw size={13} />}
+                onClick={() => {
+                  void db.getMetricsDiagnostics().then(setMetricsDiag);
+                  void db.getMetricsStatus().then(setMetricsStatus);
+                }}
+              >
+                Refresh
+              </GlowButton>
+            </div>
+          </div>
+          {metricsStatus && (
+            <p className="mt-3 font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+              FPS capture: {metricsStatus.fpsStatus.replace("_", " ")} · elevated:{" "}
+              {metricsStatus.isElevated ? "yes" : "no"} · Performance Log Users:{" "}
+              {metricsStatus.inPerfLogUsers ? "yes" : "no"} · sampling:{" "}
+              {metricsStatus.samplingActive ? "active" : "idle"} · sampler CPU:{" "}
+              {metricsStatus.samplerCpuPercent === null
+                ? "N/A"
+                : `${metricsStatus.samplerCpuPercent.toFixed(2)}%`}
+              {metricsStatus.fpsStatusMessage ? ` — ${metricsStatus.fpsStatusMessage}` : ""}
+            </p>
+          )}
+          {fpsSetupMessage && (
+            <p className="mt-2 font-hud text-[11px] uppercase leading-relaxed tracking-[0.13em] text-amber-200/80">
+              {fpsSetupMessage}
+            </p>
+          )}
+          <pre className="mt-4 max-h-[420px] overflow-auto whitespace-pre-wrap rounded-[6px] border border-[color:var(--border-gold)] bg-black/40 p-3 font-mono text-[11px] leading-relaxed text-hud-muted">
+            {formatMetricsDiagnostics(metricsDiag)}
+          </pre>
+        </GlassCard>
+      </HudFrame>
+
       <HudFrame label="discord // presence" className="mt-5">
         <GlassCard className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-4">
@@ -615,7 +952,50 @@ export default function SettingsPage() {
         </GlassCard>
       </HudFrame>
 
-      <HudFrame label="startup // effects" className="mt-5">
+      <HudFrame label="startup // windows" className="mt-5">
+        <GlassCard className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-4">
+            <Power size={22} strokeWidth={1.3} className="mt-0.5 shrink-0 text-[color:var(--accent-soft)]" />
+            <div>
+              <p className="font-hud text-[12px] uppercase tracking-[0.22em] text-[color:var(--accent-soft)]">
+                Open SMOZ at Windows login
+              </p>
+              <p className="mt-1 max-w-lg text-xs leading-relaxed text-hud-muted">
+                Starts SMOZ Launcher automatically when you sign in to Windows. Turn this off to
+                open the launcher manually.
+              </p>
+              {startupMessage && (
+                <p className="mt-2 font-hud text-[12px] uppercase tracking-[0.14em] text-hud-muted">
+                  {startupMessage}
+                </p>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Open SMOZ at Windows login"
+            aria-checked={startupEnabled}
+            disabled={startupBusy}
+            onClick={() => void toggleStartup()}
+            className={`relative h-7 w-14 shrink-0 rounded-full border transition-colors disabled:cursor-wait disabled:opacity-60 ${
+              startupEnabled
+                ? "border-[color:var(--accent-soft)]/60 bg-[color:var(--accent-soft)]/25"
+                : "border-[color:var(--border-gold)] bg-white/[0.04]"
+            }`}
+          >
+            <span
+              className={`absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full transition-all ${
+                startupEnabled
+                  ? "left-8 bg-[color:var(--accent-soft)]"
+                  : "left-1.5 bg-white/50"
+              }`}
+            />
+          </button>
+        </GlassCard>
+      </HudFrame>
+
+      <HudFrame label="splash // effects" className="mt-5">
         <GlassCard className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-4">
             <Zap size={22} strokeWidth={1.3} className="mt-0.5 shrink-0 text-[color:var(--accent-soft)]" />
@@ -803,7 +1183,7 @@ export default function SettingsPage() {
               is uploaded. Playtime is saved periodically, so a crash or forced close won't lose an
               active session.
             </p>
-            <p className="mt-3 font-mono text-[12px] text-hud-muted/70">SMOZ Launcher v0.1.1</p>
+            <p className="mt-3 font-mono text-[12px] text-hud-muted/70">SMOZ Launcher v0.1.6</p>
           </div>
         </GlassCard>
       </HudFrame>

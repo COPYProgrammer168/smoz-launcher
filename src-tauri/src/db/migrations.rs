@@ -5,7 +5,30 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/001_init.sql"),
     include_str!("../../migrations/002_playtime.sql"),
     include_str!("../../migrations/003_session_tracking.sql"),
+    include_str!("../../migrations/004_apps.sql"),
+    include_str!("../../migrations/005_launch_effect.sql"),
 ];
+
+fn apps_has_launch_effect(conn: &Connection) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(apps)")
+        .map_err(|e| format!("failed to inspect apps table: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("failed to inspect apps table: {e}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("failed to inspect apps table: {e}"))?
+    {
+        let name: String = row
+            .get(1)
+            .map_err(|e| format!("failed to inspect apps table: {e}"))?;
+        if name == "launch_effect" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 pub fn run(conn: &mut Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -34,8 +57,13 @@ pub fn run(conn: &mut Connection) -> Result<(), String> {
         let tx = conn
             .transaction()
             .map_err(|e| format!("failed to start migration {version}: {e}"))?;
-        tx.execute_batch(sql)
-            .map_err(|e| format!("migration {version} failed: {e}"))?;
+        // Migration 004 originally created the apps table without launch_effect,
+        // and migration 005 adds it. Migration 004 now includes the column too,
+        // so skip 005 when the column is already present to stay idempotent.
+        if !(version == 5 && apps_has_launch_effect(&tx)?) {
+            tx.execute_batch(sql)
+                .map_err(|e| format!("migration {version} failed: {e}"))?;
+        }
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![version, Utc::now().to_rfc3339()],

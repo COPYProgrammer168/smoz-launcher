@@ -42,9 +42,33 @@ pub fn run() {
             app.manage(overlay::OverlayService::new(overlay_settings));
             commands::launch::start_monitor(app.handle().clone());
             overlay::OverlayService::initialize(app.handle());
+
+            // Closing the launcher window must shut the app down completely.
+            // The hidden overlay window otherwise keeps the process alive, so
+            // it would linger in Task Manager after the user quits.
+            if let Some(main_window) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                main_window.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                        if let Some(overlay) = handle.get_webview_window("overlay") {
+                            let _ = overlay.close();
+                        }
+                        handle.exit(0);
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::apps::list_apps,
+            commands::apps::create_app,
+            commands::apps::update_app,
+            commands::apps::delete_app,
+            commands::apps::launch_app,
+            commands::apps::extract_app_icon,
+            commands::startup::get_startup_enabled,
+            commands::startup::set_startup_enabled,
             commands::games::list_games,
             commands::games::get_game,
             commands::games::create_game,
@@ -95,6 +119,7 @@ pub fn run() {
             commands::metrics::set_metrics_interval,
             commands::metrics::get_metrics_status,
             commands::metrics::get_latest_metrics,
+            commands::metrics::get_metrics_diagnostics,
             commands::metrics::enable_fps_capture,
             overlay::get_overlay_status,
             overlay::set_overlay_settings,
@@ -107,7 +132,9 @@ pub fn run() {
                 if let Some(overlay) = app_handle.try_state::<overlay::OverlayService>() {
                     overlay.shutdown(app_handle);
                 }
-                app_handle.state::<metrics::MetricsService>().shutdown();
+                if let Some(metrics) = app_handle.try_state::<metrics::MetricsService>() {
+                    metrics.shutdown();
+                }
             }
         });
 }

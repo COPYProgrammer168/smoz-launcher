@@ -27,6 +27,23 @@ export interface GameInput {
   installFolder?: string | null;
 }
 
+export interface WorkApp {
+  id: string;
+  name: string;
+  exePath: string;
+  args: string;
+  iconPath: string | null;
+  addedAt: string;
+  lastLaunched: string | null;
+}
+
+export interface WorkAppInput {
+  name: string;
+  exePath: string;
+  args?: string | null;
+  iconPath?: string | null;
+}
+
 export interface Collection {
   id: string;
   name: string;
@@ -119,6 +136,102 @@ export interface UpdateInfo {
   date: string | null;
 }
 
+export interface ProcessDiagnostic {
+  pid: number;
+  name: string;
+  parentPid: number | null;
+  isRoot: boolean;
+  isChild: boolean;
+  isPresenting: boolean;
+  isChosen: boolean;
+  presentCount: number;
+}
+
+export interface PresentMonDiagnostic {
+  bundled: boolean;
+  path: string | null;
+  running: boolean;
+  command: string | null;
+  lastOutputLine: string | null;
+  stderr: string | null;
+  exitCode: number | null;
+  status: string;
+  statusMessage: string | null;
+  etwPermissionOk: boolean;
+  inPerfLogUsers: boolean;
+  isElevated: boolean;
+  requiresSignOut: boolean;
+}
+
+export interface PdhCounterDiagnostic {
+  pid: number;
+  luidHigh: number;
+  luidLow: number;
+  engineType: string;
+  rawValue: number;
+  instance: string;
+  matchedGame: boolean;
+}
+
+export interface AdapterDiagnostic {
+  name: string;
+  luidHigh: number;
+  luidLow: number;
+  dxgiIndex: number | null;
+  nvmlIndex: number | null;
+  nvmlName: string | null;
+  nvmlUtilizationPercent: number | null;
+  nvmlVramUsedMb: number | null;
+  nvmlVramTotalMb: number | null;
+  nvmlTemperatureC: number | null;
+  isIntegrated: boolean;
+  isActive: boolean;
+}
+
+export interface MetricValueDiagnostic {
+  raw: string | null;
+  displayed: string | null;
+  source: string;
+}
+
+export interface MetricsStatus {
+  samplingActive: boolean;
+  overlayEnabled: boolean;
+  intervalMs: number;
+  fpsStatus: "ok" | "needs_setup" | "failed";
+  fpsStatusMessage: string | null;
+  isElevated: boolean;
+  inPerfLogUsers: boolean;
+  requiresSignOut: boolean;
+  samplerCpuPercent: number | null;
+}
+
+export interface EnableFpsCaptureResult {
+  ok: boolean;
+  requiresSignOut: boolean;
+  message: string;
+}
+
+export interface MetricsDiagnostics {
+  updatedAt: string;
+  rootPid: number | null;
+  rootName: string | null;
+  targetProcess: string | null;
+  chosenPid: number | null;
+  chosenName: string | null;
+  trackedProcesses: ProcessDiagnostic[];
+  presentMon: PresentMonDiagnostic;
+  pdhCollections: number;
+  pdhCounters: PdhCounterDiagnostic[];
+  adapters: AdapterDiagnostic[];
+  fps: MetricValueDiagnostic;
+  cpu: MetricValueDiagnostic;
+  cpuGame: MetricValueDiagnostic;
+  gpu: MetricValueDiagnostic;
+  gpuGame: MetricValueDiagnostic;
+  gpuSource: string;
+}
+
 export const db = {
   listGames: () => invoke<Game[]>("list_games"),
   getGame: (id: string) => invoke<Game | null>("get_game", { id }),
@@ -128,6 +241,19 @@ export const db = {
     invoke<void>("set_game_favorite", { id, isFavorite }),
   deleteGame: (id: string) => invoke<void>("delete_game", { id }),
   openGameLocation: (id: string) => invoke<void>("open_game_location", { id }),
+
+  listApps: () => invoke<WorkApp[]>("list_apps"),
+  createApp: (input: WorkAppInput) => invoke<WorkApp>("create_app", { input }),
+  updateApp: (id: string, input: WorkAppInput) =>
+    invoke<WorkApp>("update_app", { id, input }),
+  deleteApp: (id: string) => invoke<void>("delete_app", { id }),
+  launchApp: (id: string) => invoke<void>("launch_app", { id }),
+  extractAppIcon: (exePath: string) =>
+    invoke<string>("extract_app_icon", { exePath }),
+
+  getStartupEnabled: () => invoke<boolean>("get_startup_enabled"),
+  setStartupEnabled: (enabled: boolean) =>
+    invoke<void>("set_startup_enabled", { enabled }),
 
   listCollections: () => invoke<Collection[]>("list_collections"),
   getCollection: (id: string) => invoke<Collection | null>("get_collection", { id }),
@@ -173,4 +299,9 @@ export const db = {
 
   checkForUpdates: () => invoke<UpdateInfo | null>("check_for_updates"),
   installUpdate: () => invoke<string>("download_and_install_update"),
+  getMetricsDiagnostics: () =>
+    invoke<MetricsDiagnostics | null>("get_metrics_diagnostics"),
+  getMetricsStatus: () => invoke<MetricsStatus>("get_metrics_status"),
+  enableFpsCapture: () =>
+    invoke<EnableFpsCaptureResult>("enable_fps_capture"),
 };

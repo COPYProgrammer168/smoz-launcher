@@ -9,6 +9,15 @@ export async function pickExe(): Promise<string | null> {
   return typeof result === "string" ? result : null;
 }
 
+export async function pickApplication(): Promise<string | null> {
+  const result = await open({
+    multiple: false,
+    title: "Choose an application",
+    filters: [{ name: "Applications", extensions: ["exe"] }],
+  });
+  return typeof result === "string" ? result : null;
+}
+
 export async function pickImage(): Promise<string | null> {
   const result = await open({
     multiple: false,

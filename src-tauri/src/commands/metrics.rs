@@ -1,7 +1,9 @@
 use tauri::{AppHandle, State};
 
 use crate::metrics::presentmon::enable_fps_capture_uac;
-use crate::metrics::types::{EnableFpsCaptureResult, Metrics, MetricsStatus};
+use crate::metrics::types::{
+    EnableFpsCaptureResult, Metrics, MetricsDiagnostics, MetricsStatus,
+};
 use crate::metrics::MetricsService;
 
 #[tauri::command]
@@ -30,6 +32,13 @@ pub fn get_metrics_status(metrics: State<'_, MetricsService>) -> Result<MetricsS
 #[tauri::command]
 pub fn get_latest_metrics(metrics: State<'_, MetricsService>) -> Result<Option<Metrics>, String> {
     Ok(metrics.latest_metrics())
+}
+
+#[tauri::command]
+pub fn get_metrics_diagnostics(
+    metrics: State<'_, MetricsService>,
+) -> Result<Option<MetricsDiagnostics>, String> {
+    Ok(metrics.diagnostics())
 }
 
 #[tauri::command]

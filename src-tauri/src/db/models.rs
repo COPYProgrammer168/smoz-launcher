@@ -40,6 +40,32 @@ pub struct GameInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkApp {
+    pub id: String,
+    pub name: String,
+    pub exe_path: String,
+    pub args: String,
+    pub icon_path: Option<String>,
+    pub added_at: String,
+    pub last_launched: Option<String>,
+    pub launch_effect: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkAppInput {
+    pub name: String,
+    pub exe_path: String,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub launch_effect: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Collection {
     pub id: String,
     pub name: String,

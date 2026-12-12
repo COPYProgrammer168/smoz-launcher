@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::commands::gpu::vendor_name;
-use crate::metrics::types::{round1, ActiveGpuInfo};
+use crate::metrics::types::{
+    round1, ActiveGpuInfo, AdapterDiagnostic, PdhCounterDiagnostic,
+};
 
 #[derive(Debug, Clone)]
 pub struct DxgiAdapterInfo {
@@ -11,6 +13,8 @@ pub struct DxgiAdapterInfo {
     pub vendor_id: u32,
     pub dedicated_vram_mb: u64,
     pub is_integrated: bool,
+    /// True for the adapter DXGI reports as the high-performance preference.
+    pub is_high_performance: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,6 +29,10 @@ pub struct GpuSample {
     pub gpu_power_w: Option<f32>,
     pub gpu_core_clock_mhz: Option<u32>,
     pub gpu_mem_clock_mhz: Option<u32>,
+    pub pdh_collections: u64,
+    pub pdh_counters: Vec<PdhCounterDiagnostic>,
+    pub adapters: Vec<AdapterDiagnostic>,
+    pub gpu_source: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +162,7 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
             vendor_id: desc.VendorId,
             dedicated_vram_mb,
             is_integrated,
+            is_high_performance: Some(luid) == high_perf_luid,
         });
     }
 
@@ -169,22 +178,94 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
 // PDH Monitor (RAII)
 // ---------------------------------------------------------------------------
 
+/// Expands a wildcard PDH counter path (e.g. `\GPU Engine(*)\Utilization
+/// Percentage`) into its concrete instance paths using the local machine.
+#[cfg(windows)]
+fn expand_wildcard(path: &str) -> Result<Vec<String>, ()> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::System::Performance::PdhExpandWildCardPathW;
+
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut size: u32 = 0;
+    let status = unsafe {
+        PdhExpandWildCardPathW(
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            None,
+            &mut size,
+            0,
+        )
+    };
+    if status != PDH_MORE_DATA || size == 0 {
+        return Err(());
+    }
+    let mut buf = vec![0u16; size as usize];
+    let status = unsafe {
+        PdhExpandWildCardPathW(
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut size,
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(());
+    }
+    let mut result = Vec::new();
+    let mut start = 0usize;
+    for i in 0..buf.len() {
+        if buf[i] == 0 {
+            if i > start {
+                result.push(String::from_utf16_lossy(&buf[start..i]));
+            }
+            start = i + 1;
+        }
+    }
+    Ok(result)
+}
+
+/// Extracts the instance name from an expanded PDH path:
+/// `\GPU Engine(pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D)\Utilization Percentage`
+/// -> `pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D`.
+#[cfg(windows)]
+fn instance_name_from_path(path: &str) -> Option<String> {
+    let open = path.find('(')?;
+    let close = path.rfind(')')?;
+    (close > open).then(|| path[open + 1..close].to_string())
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PdhCounter {
+    handle: windows::Win32::System::Performance::PDH_HCOUNTER,
+    is_rate: bool,
+    instance: usize,
+}
+
 #[cfg(windows)]
 struct PdhMonitor {
     query: windows::Win32::System::Performance::PDH_HQUERY,
-    engine_counter: Option<windows::Win32::System::Performance::PDH_HCOUNTER>,
-    memory_counter: Option<windows::Win32::System::Performance::PDH_HCOUNTER>,
-    primed: bool,
+    counters: Vec<PdhCounter>,
+    instances: Vec<String>,
+    last_engine_instances: Vec<(String, f64)>,
+    /// The next collection only establishes a rate baseline and must not be
+    /// displayed (true initially and after a counter rebuild).
+    needs_baseline: bool,
+    collections: u64,
+    /// Wildcard instances must be re-expanded because `GPU Engine(*)` does not
+    /// include processes that started after the query was created.
+    last_refresh: std::time::Instant,
+    refresh_interval: std::time::Duration,
 }
 
 #[cfg(windows)]
 impl PdhMonitor {
     fn open() -> Option<Self> {
         use windows::core::PCWSTR;
-        use windows::Win32::System::Performance::{
-            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW, PDH_HCOUNTER,
-            PDH_HQUERY,
-        };
+        use windows::Win32::System::Performance::{PdhCloseQuery, PdhOpenQueryW, PDH_HQUERY};
 
         let mut query = PDH_HQUERY::default();
         let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
@@ -192,71 +273,116 @@ impl PdhMonitor {
             return None;
         }
 
-        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-        let engine_path = wide("\\GPU Engine(*)\\Utilization Percentage");
-        let memory_path = wide("\\GPU Adapter Memory(*)\\Dedicated Usage");
-
-        let mut engine_counter = PDH_HCOUNTER::default();
-        let mut memory_counter = PDH_HCOUNTER::default();
-
-        let s1 = unsafe {
-            PdhAddEnglishCounterW(query, PCWSTR(engine_path.as_ptr()), 0, &mut engine_counter)
+        let mut monitor = Self {
+            query,
+            counters: Vec::new(),
+            instances: Vec::new(),
+            last_engine_instances: Vec::new(),
+            needs_baseline: true,
+            collections: 1,
+            last_refresh: std::time::Instant::now(),
+            refresh_interval: std::time::Duration::from_secs(2),
         };
-        let s2 = unsafe {
-            PdhAddEnglishCounterW(query, PCWSTR(memory_path.as_ptr()), 0, &mut memory_counter)
-        };
-
-        if s1 != 0 && s2 != 0 {
+        if !monitor.refresh_counters() {
             unsafe {
                 let _ = PdhCloseQuery(query);
             }
             return None;
         }
-
-        // Prime initial rate sample.
-        let _ = unsafe { PdhCollectQueryData(query) };
-
-        Some(Self {
-            query,
-            engine_counter: (s1 == 0).then_some(engine_counter),
-            memory_counter: (s2 == 0).then_some(memory_counter),
-            primed: true,
-        })
+        Some(monitor)
     }
 
-    fn read_counter_array(
+    /// Re-expands the wildcard counter paths and rebuilds the counter list.
+    /// Returns false only when no counter could be added at all.
+    fn refresh_counters(&mut self) -> bool {
+        use windows::Win32::System::Performance::{
+            PdhAddEnglishCounterW, PdhRemoveCounter, PDH_HCOUNTER,
+        };
+
+        // Expand first, then rebuild only when the instance set actually
+        // changed. Rebuilding every cycle would discard the rate baseline.
+        let mut expanded: Vec<(String, bool)> = Vec::new();
+        for (wildcard, is_rate) in [
+            ("\\GPU Engine(*)\\Utilization Percentage", true),
+            ("\\GPU Adapter Memory(*)\\Dedicated Usage", false),
+        ] {
+            if let Ok(paths) = expand_wildcard(wildcard) {
+                for path in paths {
+                    expanded.push((path, is_rate));
+                }
+            }
+        }
+        let mut new_instances: Vec<String> = expanded
+            .iter()
+            .map(|(path, _)| instance_name_from_path(path).unwrap_or_else(|| path.clone()))
+            .collect();
+        new_instances.sort_unstable();
+        let mut current_instances = self.instances.clone();
+        current_instances.sort_unstable();
+        self.last_refresh = std::time::Instant::now();
+        if !self.counters.is_empty() && new_instances == current_instances {
+            return true;
+        }
+
+        for counter in self.counters.drain(..) {
+            unsafe {
+                let _ = PdhRemoveCounter(counter.handle);
+            }
+        }
+        self.instances.clear();
+
+        let mut added = 0usize;
+        for (path, is_rate) in expanded {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut handle = PDH_HCOUNTER::default();
+            let status = unsafe {
+                PdhAddEnglishCounterW(
+                    self.query,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    0,
+                    &mut handle,
+                )
+            };
+            if status != 0 {
+                continue;
+            }
+            self.counters.push(PdhCounter {
+                handle,
+                is_rate,
+                instance: added,
+            });
+            self.instances
+                .push(instance_name_from_path(&path).unwrap_or(path));
+            added += 1;
+        }
+
+        // Newly added rate counters need a baseline collection before their
+        // first real value can be computed.
+        if added > 0 {
+            self.needs_baseline = true;
+        }
+        added > 0
+    }
+
+    fn maybe_refresh(&mut self) {
+        if self.last_refresh.elapsed() >= self.refresh_interval {
+            let _ = self.refresh_counters();
+        }
+    }
+
+    fn read_counter(
         counter: windows::Win32::System::Performance::PDH_HCOUNTER,
         format: windows::Win32::System::Performance::PDH_FMT,
-    ) -> Vec<windows::Win32::System::Performance::PDH_FMT_COUNTERVALUE_ITEM_W> {
+    ) -> Option<windows::Win32::System::Performance::PDH_FMT_COUNTERVALUE> {
         use windows::Win32::System::Performance::{
-            PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W,
+            PdhGetFormattedCounterValue, PDH_FMT_COUNTERVALUE,
         };
-        const PDH_MORE_DATA: u32 = 0x8000_07D2;
 
-        let mut buf_size: u32 = 0;
-        let mut item_count: u32 = 0;
-        let st = unsafe {
-            PdhGetFormattedCounterArrayW(counter, format, &mut buf_size, &mut item_count, None)
-        };
-        if st != PDH_MORE_DATA || buf_size == 0 {
-            return Vec::new();
-        }
-        let cap = (buf_size as usize).div_ceil(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
-        let mut buf = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); cap.max(1)];
-        let st2 = unsafe {
-            PdhGetFormattedCounterArrayW(
-                counter,
-                format,
-                &mut buf_size,
-                &mut item_count,
-                Some(buf.as_mut_ptr()),
-            )
-        };
-        if st2 != 0 {
-            return Vec::new();
-        }
-        buf.truncate(item_count as usize);
-        buf
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        let status = unsafe { PdhGetFormattedCounterValue(counter, format, None, &mut value) };
+        // PDH_CSTATUS_NEW_DATA (1) is valid too; only 0/1 are displayable.
+        let cstatus_ok = value.CStatus == 0 || value.CStatus == 1;
+        (status == 0 && cstatus_ok).then_some(value)
     }
 
     fn collect(
@@ -267,9 +393,9 @@ impl PdhMonitor {
         HashMap<(i32, u32), f64>, // luid -> game pids util %
         HashMap<(i32, u32), u64>, // luid -> dedicated vram used MB
     ) {
-        use windows::Win32::System::Performance::{
-            PdhCollectQueryData, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
-        };
+        use windows::Win32::System::Performance::{PdhCollectQueryData, PDH_FMT_DOUBLE, PDH_FMT_LARGE};
+
+        self.maybe_refresh();
 
         let mut adapter_engines: HashMap<(i32, u32), HashMap<String, f64>> = HashMap::new();
         let mut game_engines: HashMap<(i32, u32), HashMap<String, f64>> = HashMap::new();
@@ -278,22 +404,32 @@ impl PdhMonitor {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return (HashMap::new(), HashMap::new(), HashMap::new());
         }
-        if !self.primed {
-            self.primed = true;
+        self.collections += 1;
+        self.last_engine_instances.clear();
+        if self.needs_baseline {
+            // The first collection after (re)creating rate counters only
+            // establishes a baseline; its values must not be displayed.
+            self.needs_baseline = false;
             return (HashMap::new(), HashMap::new(), HashMap::new());
         }
 
-        if let Some(counter) = self.engine_counter {
-            for item in Self::read_counter_array(counter, PDH_FMT_DOUBLE) {
-                if item.FmtValue.CStatus != 0 || item.szName.is_null() {
+        for counter in &self.counters {
+            let Some(instance) = self.instances.get(counter.instance).cloned() else {
+                continue;
+            };
+            if counter.is_rate {
+                let Some(value) = Self::read_counter(counter.handle, PDH_FMT_DOUBLE) else {
                     continue;
-                }
-                let name = unsafe { item.szName.to_string() }.unwrap_or_default();
-                let val = unsafe { item.FmtValue.Anonymous.doubleValue };
+                };
+                let val = unsafe { value.Anonymous.doubleValue };
                 if !val.is_finite() || val <= 0.0 {
                     continue;
                 }
-                if let Some((pid, luid, engtype)) = parse_gpu_engine_instance(&name) {
+                self.last_engine_instances.push((instance.clone(), val));
+                if let Some((pid, luid, engtype)) = parse_gpu_engine_instance(&instance) {
+                    // Task Manager semantics: sum instances of the same engine
+                    // type (e.g. phys_0_eng_0 + eng_1), then take the MAX
+                    // across engine types (not the sum across types).
                     *adapter_engines
                         .entry(luid)
                         .or_default()
@@ -307,25 +443,22 @@ impl PdhMonitor {
                             .or_insert(0.0) += val;
                     }
                 }
-            }
-        }
-
-        if let Some(counter) = self.memory_counter {
-            for item in Self::read_counter_array(counter, PDH_FMT_LARGE) {
-                if item.FmtValue.CStatus != 0 || item.szName.is_null() {
+            } else {
+                let Some(value) = Self::read_counter(counter.handle, PDH_FMT_LARGE) else {
                     continue;
-                }
-                let name = unsafe { item.szName.to_string() }.unwrap_or_default();
-                let val = unsafe { item.FmtValue.Anonymous.largeValue };
+                };
+                let val = unsafe { value.Anonymous.largeValue };
                 if val <= 0 {
                     continue;
                 }
-                if let Some(luid) = parse_gpu_memory_instance(&name) {
+                if let Some(luid) = parse_gpu_memory_instance(&instance) {
                     *vram_used_bytes.entry(luid).or_insert(0) += val as u64;
                 }
             }
         }
 
+        // MAX across engine types after summing instances within each type,
+        // capped at 100 like Task Manager.
         let collapse_engines = |map: HashMap<(i32, u32), HashMap<String, f64>>| {
             map.into_iter()
                 .map(|(luid, by_type)| {
@@ -398,34 +531,95 @@ impl GpuSampler {
         self.last_active_luid = None;
     }
 
+    fn diagnostic_adapters(&self, active_luid: Option<(i32, u32)>) -> Vec<AdapterDiagnostic> {
+        let mut result = Vec::new();
+        for (index, adapter) in self.adapters.iter().enumerate() {
+            let mut diagnostic = AdapterDiagnostic {
+                name: adapter.name.clone(),
+                luid_high: adapter.luid.0,
+                luid_low: adapter.luid.1,
+                dxgi_index: Some(index as u32),
+                nvml_index: None,
+                nvml_name: None,
+                nvml_utilization_percent: None,
+                nvml_vram_used_mb: None,
+                nvml_vram_total_mb: None,
+                nvml_temperature_c: None,
+                is_integrated: adapter.is_integrated,
+                is_active: active_luid == Some(adapter.luid),
+            };
+            if adapter.vendor_id == 0x10DE {
+                if let (Some(nvml), Some(nvml_index)) =
+                    (self.nvml.as_ref(), self.find_nvml_device_index(adapter))
+                {
+                    if let Ok(device) = nvml.device_by_index(nvml_index) {
+                        diagnostic.nvml_index = Some(nvml_index);
+                        diagnostic.nvml_name = device.name().ok();
+                        if let Ok(rates) = device.utilization_rates() {
+                            diagnostic.nvml_utilization_percent = round1(rates.gpu as f32);
+                        }
+                        if let Ok(memory) = device.memory_info() {
+                            diagnostic.nvml_vram_used_mb = Some(memory.used / (1024 * 1024));
+                            diagnostic.nvml_vram_total_mb = Some(memory.total / (1024 * 1024));
+                        }
+                        if let Ok(temp) = device
+                            .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
+                        {
+                            diagnostic.nvml_temperature_c = round1(temp as f32);
+                        }
+                    }
+                }
+            }
+            result.push(diagnostic);
+        }
+        result
+    }
+
     fn find_adapter(&self, luid: (i32, u32)) -> Option<&DxgiAdapterInfo> {
         self.adapters.iter().find(|a| a.luid == luid)
     }
 
-    fn find_nvml_device_index(&self, adapter_name: Option<&str>) -> Option<u32> {
+    /// Map a DXGI adapter to its NVML device index. Prefers PCI bus/device
+    /// identity over name matching, and never silently falls back to device 0
+    /// (which may be a different GPU).
+    fn find_nvml_device_index(&self, adapter: &DxgiAdapterInfo) -> Option<u32> {
         let nvml = self.nvml.as_ref()?;
         let count = nvml.device_count().ok()?;
         if count == 0 {
             return None;
         }
-        if let Some(target) = adapter_name {
-            let norm_target = target.to_ascii_lowercase();
-            for i in 0..count {
-                if let Ok(dev) = nvml.device_by_index(i) {
-                    if let Ok(name) = dev.name() {
-                        let norm_dev = name.to_ascii_lowercase();
-                        if norm_target.contains(&norm_dev) || norm_dev.contains(&norm_target) {
-                            return Some(i);
-                        }
-                    }
-                }
+
+        // DXGI exposes the PCI location through the adapter description only
+        // indirectly; match on the device name first, then verify uniqueness.
+        let target = adapter.name.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        for i in 0..count {
+            let Ok(dev) = nvml.device_by_index(i) else {
+                continue;
+            };
+            let Ok(name) = dev.name() else {
+                continue;
+            };
+            let candidate = name.to_ascii_lowercase();
+            if target.contains(&candidate) || candidate.contains(&target) {
+                matches.push(i);
             }
         }
-        Some(0)
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+        // Multiple or zero name matches: only safe to use index 0 when NVML
+        // reports exactly one device.
+        if count == 1 {
+            Some(0)
+        } else {
+            None
+        }
     }
 
     pub fn sample(&mut self, game_pids: &HashSet<u32>) -> GpuSample {
         let mut out = GpuSample::default();
+        out.gpu_source = "PDH".into();
 
         #[cfg(windows)]
         let (adapter_util, game_util, pdh_vram_mb) = match self.pdh.as_mut() {
@@ -457,6 +651,17 @@ impl GpuSampler {
                 .map(|(luid, _)| *luid)
             {
                 self.last_active_luid = Some(luid);
+            } else {
+                // No per-process GPU activity yet (typical for a launcher
+                // stub). Assume Windows' high-performance adapter so GPU and
+                // NVML telemetry are still meaningful, and let a later PDH
+                // hit correct the choice.
+                self.last_active_luid = self
+                    .adapters
+                    .iter()
+                    .find(|a| a.is_high_performance && !a.is_integrated)
+                    .or_else(|| self.adapters.iter().find(|a| !a.is_integrated))
+                    .map(|a| a.luid);
             }
         }
 
@@ -468,46 +673,58 @@ impl GpuSampler {
                 vendor: adapter.vendor.clone(),
             });
             out.igpu_warning = adapter.is_integrated && self.has_discrete_gpu;
-            #[cfg(windows)]
-            let pdh_available = self.pdh.is_some();
-            #[cfg(not(windows))]
-            let pdh_available = false;
 
+            // Per-process GPU usage from PDH. Unavailable stays `None`
+            // (displayed as N/A), never a fabricated 0.
             out.gpu_game_util_percent = game_util
                 .get(&adapter.luid)
-                .and_then(|v| round1(*v as f32))
-                .or(if pdh_available { Some(0.0) } else { None });
+                .and_then(|v| round1(*v as f32));
+            // Whole-adapter usage from PDH (MAX across engine types).
             out.gpu_util_percent = adapter_util
                 .get(&adapter.luid)
-                .and_then(|v| round1(*v as f32))
-                .or(if pdh_available { Some(0.0) } else { None });
+                .and_then(|v| round1(*v as f32));
             out.vram_used_mb = pdh_vram_mb.get(&adapter.luid).copied();
             if adapter.dedicated_vram_mb > 0 {
                 out.vram_total_mb = Some(adapter.dedicated_vram_mb);
             }
 
+            // NVIDIA: whole-GPU utilization (Task Manager's GPU % definition)
+            // from NVML for the adapter the game actually uses. This is more
+            // accurate than PDH's per-engine maximum.
             if adapter.vendor_id == 0x10DE {
-                self.fill_nvml(Some(&adapter.name), &mut out);
-            }
-        } else {
-            // Active GPU not yet observed in PDH; if there is an NVIDIA GPU and PDH
-            // is unavailable or idle, report NVIDIA telemetry if available without
-            // guessing active_gpu.
-            if self.nvml.is_some() {
-                let nvidia_adapter = self.adapters.iter().find(|a| a.vendor_id == 0x10DE);
-                if let Some(nv) = nvidia_adapter {
-                    self.fill_nvml(Some(&nv.name), &mut out);
-                }
+                self.fill_nvml(adapter, &mut out);
             }
         }
+
+        #[cfg(windows)]
+        if let Some(pdh) = self.pdh.as_ref() {
+            out.pdh_collections = pdh.collections;
+            out.pdh_counters = pdh
+                .last_engine_instances
+                .iter()
+                .filter_map(|(instance, value)| {
+                    let (pid, luid, engine_type) = parse_gpu_engine_instance(instance)?;
+                    Some(PdhCounterDiagnostic {
+                        pid,
+                        luid_high: luid.0,
+                        luid_low: luid.1,
+                        engine_type: engine_type.to_string(),
+                        raw_value: *value,
+                        instance: instance.clone(),
+                        matched_game: game_pids.contains(&pid),
+                    })
+                })
+                .collect();
+        }
+        out.adapters = self.diagnostic_adapters(self.last_active_luid);
 
         out
     }
 
-    fn fill_nvml(&self, adapter_name: Option<&str>, out: &mut GpuSample) {
+    fn fill_nvml(&self, adapter: &DxgiAdapterInfo, out: &mut GpuSample) {
         use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 
-        let Some(idx) = self.find_nvml_device_index(adapter_name) else {
+        let Some(idx) = self.find_nvml_device_index(adapter) else {
             return;
         };
         let Some(nvml) = self.nvml.as_ref() else {
@@ -519,6 +736,7 @@ impl GpuSampler {
 
         if let Ok(rates) = dev.utilization_rates() {
             out.gpu_util_percent = round1(rates.gpu as f32);
+            out.gpu_source = "NVML".into();
         }
         if let Ok(mem) = dev.memory_info() {
             out.vram_used_mb = Some(mem.used / (1024 * 1024));
@@ -566,5 +784,21 @@ mod tests {
         let inst = "luid_0x00000000_0x00012A34_phys_0";
         assert_eq!(parse_gpu_memory_instance(inst), Some((0, 0x00012A34)));
         assert!(parse_gpu_memory_instance("pid_123_luid_0x0_0x1").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extracts_instance_name_from_expanded_pdh_paths() {
+        let engine = r"\GPU Engine(pid_14892_luid_0x00000000_0x00012A34_phys_0_eng_0_engtype_3D)\Utilization Percentage";
+        assert_eq!(
+            instance_name_from_path(engine).as_deref(),
+            Some("pid_14892_luid_0x00000000_0x00012A34_phys_0_eng_0_engtype_3D")
+        );
+        let memory = r"\GPU Adapter Memory(luid_0x00000000_0x00012A34_phys_0)\Dedicated Usage";
+        assert_eq!(
+            instance_name_from_path(memory).as_deref(),
+            Some("luid_0x00000000_0x00012A34_phys_0")
+        );
+        assert!(instance_name_from_path("no-parens").is_none());
     }
 }

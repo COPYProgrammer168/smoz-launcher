@@ -16,6 +16,7 @@ const STORE_KEY: &str = "overlay";
 const WINDOW_LABEL: &str = "overlay";
 const EVENT_TOAST: &str = "overlay-toast";
 const EVENT_STATUS: &str = "overlay-status";
+const EVENT_SETTINGS: &str = "overlay-settings";
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,50 @@ fn default_hotkey() -> String {
     "Ctrl+Shift+O".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThunderStyle {
+    /// Jagged lightning bolts around the frame (default).
+    ThunderLoop,
+    /// Pulsing neon glow around the frame.
+    NeonPulse,
+    /// Slow gradient sweep around the frame.
+    GradientFlow,
+    /// No frame animation.
+    Off,
+}
+
+impl Default for ThunderStyle {
+    fn default() -> Self {
+        Self::ThunderLoop
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThunderSpeed {
+    Slow,
+    Normal,
+    Fast,
+}
+
+impl Default for ThunderSpeed {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl ThunderSpeed {
+    /// Seconds multiplier used by the spawn interval.
+    pub fn seconds(self) -> f32 {
+        match self {
+            Self::Slow => 5.0,
+            Self::Normal => 3.0,
+            Self::Fast => 1.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverlaySettings {
@@ -88,6 +133,26 @@ pub struct OverlaySettings {
     pub anchor: OverlayAnchor,
     pub offset_x: i32,
     pub offset_y: i32,
+    /// Frame animation style. Defaults to the looping thunder animation.
+    pub thunder_style: ThunderStyle,
+    pub thunder_speed: ThunderSpeed,
+    /// Background alpha only (0 = fully transparent). Text and effects stay opaque.
+    pub background_opacity: u8,
+    /// Ignore Windows "reduced motion" and keep animating.
+    pub always_animate: bool,
+    /// Low impact mode disables all frame animation.
+    pub low_impact: bool,
+    /// Overlay scale in percent (50..=250).
+    pub scale: u16,
+    /// Scale the whole HUD box with the text (uniform zoom). When false, only
+    /// text sizes scale and the box auto-fits the content.
+    pub scale_box: bool,
+    /// Settings schema version, bumped when stored fields change meaning.
+    pub settings_version: u32,
+}
+
+fn default_settings_version() -> u32 {
+    2
 }
 
 impl Default for OverlaySettings {
@@ -100,6 +165,14 @@ impl Default for OverlaySettings {
             anchor: OverlayAnchor::default(),
             offset_x: 0,
             offset_y: 0,
+            thunder_style: ThunderStyle::default(),
+            thunder_speed: ThunderSpeed::default(),
+            background_opacity: 82,
+            always_animate: false,
+            low_impact: false,
+            scale: 100,
+            scale_box: true,
+            settings_version: default_settings_version(),
         }
     }
 }
@@ -113,6 +186,9 @@ impl OverlaySettings {
         }
         self.offset_x = self.offset_x.clamp(-4000, 4000);
         self.offset_y = self.offset_y.clamp(-4000, 4000);
+        self.background_opacity = self.background_opacity.min(100);
+        self.scale = self.scale.clamp(50, 250);
+        self.settings_version = default_settings_version();
         self
     }
 
@@ -246,6 +322,9 @@ impl OverlayService {
         if let Err(error) = persist_settings(app, &settings) {
             return Err(error);
         }
+        // Push the visual settings to the overlay page immediately so opacity
+        // and the frame animation update without restarting the game session.
+        let _ = app.emit_to(WINDOW_LABEL, EVENT_SETTINGS, settings.clone());
         app.state::<crate::metrics::MetricsService>()
             .set_overlay_enabled(settings.enabled, app);
         if !settings.enabled {
@@ -296,8 +375,10 @@ impl OverlayService {
         if let Err(error) = service.register_hotkeys_for(app, &service.settings()) {
             eprintln!("[overlay] {error}");
         }
+        let initial_settings = service.settings();
+        let _ = app.emit_to(WINDOW_LABEL, EVENT_SETTINGS, initial_settings.clone());
         app.state::<crate::metrics::MetricsService>()
-            .set_overlay_enabled(service.settings().enabled, app);
+            .set_overlay_enabled(initial_settings.enabled, app);
         service.start_poller(app.clone());
         service.publish_status(app);
     }
@@ -650,7 +731,12 @@ fn find_window_for_tracks(tracks: &[TrackedGame]) -> Option<GameWindow> {
     }
     let snapshot = snapshot_processes();
     for track in tracks {
-        let pids = collect_game_pids(track, &snapshot);
+        let mut pids = collect_game_pids(track, &snapshot);
+        for &pid in &track.game_pids {
+            if snapshot.contains_key(&pid) {
+                pids.insert(pid);
+            }
+        }
         if let Some(window) = find_window(&pids) {
             return Some(window);
         }
@@ -782,6 +868,9 @@ struct Placement {
     height: i32,
 }
 
+/// Transparent margin reserved around the HUD for the frame effects canvas.
+pub const FX_MARGIN: i32 = 36;
+
 fn compute_placement(
     game: &GameWindow,
     settings: &OverlaySettings,
@@ -790,40 +879,55 @@ fn compute_placement(
 ) -> Placement {
     let scale = game.dpi as f64 / 96.0;
     let margin = (16.0 * scale).round() as i32;
+    // The HUD box scale (CSS variable scaling inside the webview) also scales
+    // the transparent FX margin reserved around it.
+    let box_scale = if settings.scale_box {
+        f64::from(settings.scale) / 100.0
+    } else {
+        1.0
+    };
+    let fx = (FX_MARGIN as f64 * box_scale * scale).round() as i32;
+    // User offsets are in unscaled logical pixels: never multiplied by the
+    // overlay scale, only by Windows DPI.
     let offset_x = (settings.offset_x as f64 * scale).round() as i32;
     let offset_y = (settings.offset_y as f64 * scale).round() as i32;
     let work_width = game.work.right - game.work.left;
     let work_height = game.work.bottom - game.work.top;
-    let width = ((content_width.clamp(80.0, 1600.0) * scale).round() as i32).clamp(1, work_width);
-    let height =
-        ((content_height.clamp(32.0, 1200.0) * scale).round() as i32).clamp(1, work_height);
+    // The reported content size is the full stage (HUD + FX margin) measured
+    // by the webview, so it already includes the overlay scale — only DPI
+    // conversion is applied here.
+    let width = ((content_width.clamp(80.0, 4000.0) * scale).round() as i32).clamp(1, work_width.max(1));
+    let height = ((content_height.clamp(32.0, 4000.0) * scale).round() as i32)
+        .clamp(1, work_height.max(1));
 
     let x = match settings.anchor {
         OverlayAnchor::TopLeft | OverlayAnchor::CenterLeft | OverlayAnchor::BottomLeft => {
-            game.work.left + margin + offset_x
+            game.work.left + margin - fx + offset_x
         }
         OverlayAnchor::TopCenter | OverlayAnchor::Center | OverlayAnchor::BottomCenter => {
             game.work.left + (work_width - width) / 2 + offset_x
         }
         OverlayAnchor::TopRight | OverlayAnchor::CenterRight | OverlayAnchor::BottomRight => {
-            game.work.right - width - margin + offset_x
+            game.work.right - width - margin + fx + offset_x
         }
     };
     let y = match settings.anchor {
         OverlayAnchor::TopLeft | OverlayAnchor::TopCenter | OverlayAnchor::TopRight => {
-            game.work.top + margin + offset_y
+            game.work.top + margin - fx + offset_y
         }
         OverlayAnchor::CenterLeft | OverlayAnchor::Center | OverlayAnchor::CenterRight => {
             game.work.top + (work_height - height) / 2 + offset_y
         }
         OverlayAnchor::BottomLeft | OverlayAnchor::BottomCenter | OverlayAnchor::BottomRight => {
-            game.work.bottom - height - margin + offset_y
+            game.work.bottom - height - margin + fx + offset_y
         }
     };
 
+    // Allow the transparent FX margin to extend past the work area while
+    // keeping the visible HUD inside it.
     Placement {
-        x: x.clamp(game.work.left, game.work.right - width),
-        y: y.clamp(game.work.top, game.work.bottom - height),
+        x: x.clamp(game.work.left - fx, game.work.right - width + fx),
+        y: y.clamp(game.work.top - fx, game.work.bottom - height + fx),
         width,
         height,
     }
