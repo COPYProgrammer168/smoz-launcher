@@ -9,7 +9,7 @@ use crate::db::models::{Game, GameInput};
 use crate::state::AppState;
 
 pub(crate) const COLUMNS: &str =
-    "id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder";
+    "id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder, auto_record";
 
 pub(crate) fn map_game(row: &Row<'_>) -> rusqlite::Result<Game> {
     Ok(Game {
@@ -25,6 +25,7 @@ pub(crate) fn map_game(row: &Row<'_>) -> rusqlite::Result<Game> {
         last_played: row.get("last_played")?,
         watch_process: row.get("watch_process")?,
         install_folder: row.get::<_, String>("install_folder").unwrap_or_default(),
+        auto_record: row.get::<_, i64>("auto_record").unwrap_or(0) != 0,
     })
 }
 
@@ -111,12 +112,13 @@ pub fn create_game(
         last_played: None,
         watch_process,
         install_folder,
+        auto_record: input.auto_record.unwrap_or(false),
     };
 
     let conn = db::lock_mutex(&state.db)?;
     conn.execute(
-        "INSERT INTO games (id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO games (id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder, auto_record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             game.id,
             game.name,
@@ -130,6 +132,7 @@ pub fn create_game(
             game.last_played,
             game.watch_process,
             game.install_folder,
+            game.auto_record as i64,
         ],
     )
     .map_err(|e| format!("Could not save the game: {e}"))?;
@@ -195,11 +198,13 @@ pub fn update_game(
         last_played: existing.last_played,
         watch_process,
         install_folder,
+        auto_record: input.auto_record.unwrap_or(false),
     };
 
     conn.execute(
         "UPDATE games SET name = ?2, exe_path = ?3, args = ?4, cover_path = ?5,
-                    banner_path = ?6, is_favorite = ?7, run_as_admin = ?8, watch_process = ?9, install_folder = ?10
+                    banner_path = ?6, is_favorite = ?7, run_as_admin = ?8, watch_process = ?9, install_folder = ?10,
+                    auto_record = ?11
              WHERE id = ?1",
         params![
             id,
@@ -212,6 +217,7 @@ pub fn update_game(
             game.run_as_admin as i64,
             game.watch_process,
             game.install_folder,
+            game.auto_record as i64,
         ],
     )
     .map_err(|e| format!("Could not update the game: {e}"))?;

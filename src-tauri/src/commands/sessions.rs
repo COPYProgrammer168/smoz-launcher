@@ -44,7 +44,7 @@ pub(crate) fn finish(conn: &rusqlite::Connection, session_id: &str, seconds: i64
     );
 }
 
-pub(crate) fn recover_stale(conn: &rusqlite::Connection) {
+pub(crate) fn recover_stale(conn: &rusqlite::Connection, keep: &std::collections::HashSet<String>) {
     let rows: Vec<(String, String, Option<String>, i64)> = match conn.prepare(
         "SELECT id, started_at, heartbeat_at, duration_seconds FROM sessions WHERE ended_at IS NULL",
     ) {
@@ -56,6 +56,10 @@ pub(crate) fn recover_stale(conn: &rusqlite::Connection) {
     };
 
     for (id, started_at, heartbeat_at, saved) in rows {
+        // Sessions re-attached to a still-running game stay open.
+        if keep.iter().any(|session_id| session_id == &id) {
+            continue;
+        }
         let last = heartbeat_at.as_deref().unwrap_or(&started_at);
         let recovered = elapsed_seconds(last).max(saved);
         finish(conn, &id, recovered);

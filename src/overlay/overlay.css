@@ -164,6 +164,105 @@ body {
   letter-spacing: 0.18em;
 }
 
+.rec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--s));
+  color: #ff6b6b;
+  font-family: "Orbitron", sans-serif;
+  font-size: calc(9px * var(--s));
+  letter-spacing: 0.18em;
+}
+
+.rec-badge[hidden] {
+  display: none;
+}
+
+.rec-dot {
+  width: calc(6px * var(--s));
+  height: calc(6px * var(--s));
+  border-radius: 50%;
+  background: #ff4d4d;
+  box-shadow: 0 0 calc(8px * var(--s)) rgba(255, 77, 77, 0.8);
+  animation: rec-pulse 1.2s ease-in-out infinite;
+}
+
+/* Instant-replay buffer indicator: same red dot, different label. */
+.clip-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--s));
+  color: #ff9a9a;
+  font-family: "Orbitron", sans-serif;
+  font-size: calc(9px * var(--s));
+  letter-spacing: 0.18em;
+}
+
+.clip-badge[hidden] {
+  display: none;
+}
+
+.clip-dot {
+  width: calc(6px * var(--s));
+  height: calc(6px * var(--s));
+  border-radius: 50%;
+  background: #ff4d4d;
+  box-shadow: 0 0 calc(6px * var(--s)) rgba(255, 77, 77, 0.7);
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+/* Clip save feedback. */
+.toast.toast-saving {
+  border-color: rgba(226, 193, 122, 0.6);
+  color: #ffe6ad;
+}
+
+.toast.toast-saved {
+  border-color: rgba(255, 212, 121, 0.95);
+  background: rgba(28, 22, 8, 0.97);
+  color: #ffd479;
+}
+
+.toast.toast-error {
+  border-color: rgba(255, 107, 107, 0.75);
+  background: rgba(32, 8, 10, 0.97);
+  color: #ff9a9a;
+}
+
+#border-flash.is-clip-flash {
+  border-width: calc(2px * var(--s));
+  border-color: rgba(255, 212, 121, 1);
+  box-shadow:
+    0 0 calc(18px * var(--s)) rgba(255, 212, 121, 0.55),
+    inset 0 0 calc(24px * var(--s)) rgba(255, 212, 121, 0.25);
+  animation: clip-flash 700ms ease-out;
+}
+
+@keyframes clip-flash {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  35% {
+    opacity: 0.85;
+    transform: scale(1.008);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
 .metric-grid {
   position: relative;
   z-index: 1;

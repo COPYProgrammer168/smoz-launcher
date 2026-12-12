@@ -48,6 +48,9 @@ const cpuValue = document.getElementById("cpu");
 const gpuValue = document.getElementById("gpu");
 const modeValue = document.getElementById("mode");
 const toast = document.getElementById("toast");
+const recBadge = document.getElementById("rec-badge");
+const recTime = document.getElementById("rec-time");
+const clipBadge = document.getElementById("clip-badge");
 
 const ctx = canvas?.getContext("2d") ?? null;
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -71,6 +74,46 @@ let gameRunning = false;
 let lastMetricsAt = 0;
 let reducedMotion = reducedMotionQuery.matches;
 let frameTime = 0;
+
+let recordingStartedAt: number | null = null;
+let recTimer: number | undefined;
+
+function updateRecTime() {
+  if (!recTime || recordingStartedAt === null) return;
+  const seconds = Math.max(0, Math.floor((Date.now() - recordingStartedAt) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  recTime.textContent =
+    hours > 0
+      ? `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`
+      : `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+}
+
+function setRecording(active: boolean, startedAt?: string | null) {
+  if (!recBadge) return;
+  if (active) {
+    const parsed = startedAt ? new Date(startedAt).getTime() : NaN;
+    recordingStartedAt = Number.isNaN(parsed) ? Date.now() : parsed;
+    recBadge.hidden = false;
+    updateRecTime();
+    if (recTimer === undefined) {
+      recTimer = window.setInterval(updateRecTime, 1000);
+    }
+  } else {
+    recBadge.hidden = true;
+    recordingStartedAt = null;
+    if (recTimer !== undefined) {
+      window.clearInterval(recTimer);
+      recTimer = undefined;
+    }
+  }
+}
+
+type RecordingStatusPayload = {
+  active: boolean;
+  startedAt: string | null;
+};
 
 type Point = { x: number; y: number };
 type Bolt = {
@@ -135,15 +178,62 @@ function render(metrics: Metrics | null) {
   );
 }
 
-function showToast(message: string) {
+function showToast(message: string, variant: "info" | "saving" | "saved" | "error" = "info", durationMs = 1000) {
   if (!toast) return;
   toast.textContent = message;
+  toast.classList.remove("toast-saving", "toast-saved", "toast-error");
+  if (variant === "saving") toast.classList.add("toast-saving");
+  if (variant === "saved") toast.classList.add("toast-saved");
+  if (variant === "error") toast.classList.add("toast-error");
   toast.classList.add("is-visible");
   if (toastTimer !== undefined) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toast.classList.remove("is-visible");
     toastTimer = undefined;
-  }, 1000);
+  }, durationMs);
+}
+
+/** Quick gold flash around the HUD frame when a clip is saved. */
+function flashClipFrame() {
+  if (!flash) return;
+  flash.classList.remove("is-clip-flash");
+  // Force a reflow so the animation restarts on rapid saves.
+  void flash.offsetWidth;
+  flash.classList.add("is-clip-flash");
+  window.setTimeout(() => flash.classList.remove("is-clip-flash"), 750);
+}
+
+function setClipBuffer(active: boolean) {
+  if (!clipBadge) return;
+  clipBadge.hidden = !active;
+}
+
+/**
+ * Short synthesized chime for clip saves. Created on demand so the overlay
+ * stays silent (and allocates nothing) unless the setting is enabled.
+ */
+let audioContext: AudioContext | null = null;
+function playClipSound() {
+  try {
+    audioContext ??= new AudioContext();
+    const now = audioContext.currentTime;
+    const notes = [880, 1320];
+    notes.forEach((frequency, index) => {
+      const oscillator = audioContext!.createOscillator();
+      const gain = audioContext!.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.value = frequency;
+      const start = now + index * 0.07;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.16);
+      oscillator.connect(gain).connect(audioContext!.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.18);
+    });
+  } catch {
+    // Audio is a nicety; never let it break the HUD.
+  }
 }
 
 function reportSize() {
@@ -643,6 +733,13 @@ async function start() {
   }
 
   try {
+    const recording = await invoke<RecordingStatusPayload>("get_recording_status");
+    setRecording(recording.active, recording.startedAt);
+  } catch {
+    setRecording(false);
+  }
+
+  try {
     await listen<Metrics>("performance-metrics", (event) => {
       render(event.payload);
       updateAnimationState();
@@ -658,6 +755,54 @@ async function start() {
       gameRunning = event.payload.gameRunning;
       applyVisual(event.payload.settings);
     });
+    await listen<RecordingStatusPayload>("recording-started", (event) => {
+      setRecording(true, event.payload?.startedAt ?? null);
+    });
+    await listen("recording-stopped", () => {
+      setRecording(false);
+    });
+    await listen("recording-error", () => {
+      setRecording(false);
+      showToast("Recording stopped");
+    });
+
+    // --- Instant replay ---------------------------------------------------
+    await listen("clip-saving", () => {
+      showToast("Saving...", "saving", 2500);
+    });
+    await listen("clip-bookmarked", () => {
+      showToast("⚑ BOOKMARK", "saved", 1400);
+    });
+    await listen<{ durationS?: number }>("clip-saved-ui", (event) => {
+      const seconds = Math.round(event.payload?.durationS ?? 0);
+      showToast(seconds > 0 ? `CLIP SAVED - ${seconds}s` : "CLIP SAVED", "saved", 2200);
+      flashClipFrame();
+    });
+    await listen<string>("clip-error", (event) => {
+      showToast(event.payload || "Clip could not be saved", "error", 2600);
+    });
+    await listen("clip-save-sound", () => {
+      playClipSound();
+    });
+    await listen("clip-buffer-stopped", () => {
+      setClipBuffer(false);
+    });
+    await listen<{ running?: boolean }>("clip-buffer-started", (event) => {
+      setClipBuffer(Boolean(event.payload?.running ?? true));
+    });
+
+    // The HUD is the only clip surface, so poll the buffer state. This is
+    // cheap (a lock + folder scan) and keeps the dot correct after restarts.
+    const pollClipBuffer = async () => {
+      try {
+        const status = await invoke<{ running: boolean }>("clip_buffer_status");
+        setClipBuffer(status.running);
+      } catch {
+        setClipBuffer(false);
+      }
+    };
+    void pollClipBuffer();
+    window.setInterval(() => void pollClipBuffer(), 3000);
   } catch {
     return;
   }

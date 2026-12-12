@@ -176,8 +176,8 @@ fn apply_backup(
 
     for game in &backup.games {
         tx.execute(
-            "INSERT INTO games (id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO games (id, name, exe_path, args, cover_path, banner_path, is_favorite, run_as_admin, added_at, last_played, watch_process, install_folder, auto_record)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 exe_path = excluded.exe_path,
@@ -189,7 +189,8 @@ fn apply_backup(
                 added_at = excluded.added_at,
                 last_played = COALESCE(excluded.last_played, games.last_played),
                 watch_process = excluded.watch_process,
-                install_folder = excluded.install_folder",
+                install_folder = excluded.install_folder,
+                auto_record = excluded.auto_record",
             params![
                 game.id,
                 game.name,
@@ -203,6 +204,7 @@ fn apply_backup(
                 game.last_played,
                 game.watch_process,
                 game.install_folder,
+                game.auto_record as i64,
             ],
         )
         .map_err(|e| format!("Could not restore game {}: {e}", game.name))?;

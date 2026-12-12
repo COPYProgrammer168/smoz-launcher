@@ -46,7 +46,7 @@
       "csp": null,
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPDATA/**"]
+        "scope": ["$APPDATA/**", "$VIDEO/**"]
       }
     }
   },
@@ -54,10 +54,13 @@
     "active": true,
     "targets": "all",
     "externalBin": [
-      "binaries/PresentMon"
+      "binaries/PresentMon",
+      "binaries/ffmpeg"
     ],
     "resources": [
-      "binaries/PresentMon-LICENSE.txt"
+      "binaries/PresentMon-LICENSE.txt",
+      "binaries/ffmpeg-LICENSE.txt",
+      "binaries/ffmpeg-BUILD-INFO.txt"
     ],
     "icon": [
       "icons/32x32.png",

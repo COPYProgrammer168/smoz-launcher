@@ -1,51 +1,100 @@
-use serde::{Deserialize, Serialize};
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, Manager,
+};
 
-use tauri::Manager;
-use tauri::Window;
+use crate::clips::{ClipBufferService, ClipSettings};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrayMenuItem {
-    pub label: String,
-    pub clicked: bool,
-}
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let settings = ClipSettings::load(app);
+    let save_1 = CheckMenuItem::with_id(
+        app,
+        "save-length-1",
+        "1 minute",
+        true,
+        settings.save_length_minutes == 1,
+        None::<&str>,
+    )?;
+    let save_2 = CheckMenuItem::with_id(
+        app,
+        "save-length-2",
+        "2 minutes",
+        true,
+        settings.save_length_minutes == 2,
+        None::<&str>,
+    )?;
+    let save_3 = CheckMenuItem::with_id(
+        app,
+        "save-length-3",
+        "3 minutes",
+        true,
+        settings.save_length_minutes == 3,
+        None::<&str>,
+    )?;
+    let save_5 = CheckMenuItem::with_id(
+        app,
+        "save-length-5",
+        "5 minutes",
+        true,
+        settings.save_length_minutes == 5,
+        None::<&str>,
+    )?;
+    let save_length = Submenu::with_items(
+        app,
+        "Save last",
+        true,
+        &[&save_1, &save_2, &save_3, &save_5],
+    )?;
 
-#[tauri::command]
-pub fn setup_tray() -> Result<String, String> {
-    tauri::plugin::tray::Builder::new()
-        .with_menu(
-            tauri::plugin::tray::TrayIconBuilder::new()
-                .with_menu(
-                    tauri::plugin::tray::TrayMenuBuilder::new()
-                        .add_item(tauri::plugin::tray::TrayMenuItem::new("Show", || {}).build()?)
-                        .add_item(tauri::plugin::tray::TrayMenuItem::new("Hide", || {}).build()?)
-                        .add_native_separator()?
-                        .add_item(tauri::plugin::tray::TrayMenuItem::new("Exit", || {}).build()?)
-                        .build()?
-                )
-                .with_icon("icons/32x32.png")
-                .build()?
-        )
-        .build()
-        .map_err(|e| format!("Failed to setup tray: {e}"))?;
+    let show = MenuItem::with_id(app, "show", "Show SMOZ", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let exit = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &save_length, &separator, &exit])?;
+    let items = [save_1, save_2, save_3, save_5];
 
-    Ok("tray setup complete".into())
-}
-
-#[tauri::command]
-pub fn minimize_to_tray() -> Result<String, String> {
-    // This will be called from the React side to minimize to tray
-    Ok("minimized to tray".into())
-}
-
-#[tauri::command]
-pub fn focus_window() -> Result<String, String> {
-    // This will be called from the React side to focus the window
-    Ok("window focused".into())
-}
-
-#[tauri::command]
-pub fn exit_app() -> Result<String, String> {
-    std::process::exit(0);
-    Ok("app exited".into())
+    let mut builder = TrayIconBuilder::with_id("smoz-tray")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(move |app, event| {
+            let id = event.id().as_ref();
+            if id == "show" {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                return;
+            }
+            if id == "exit" {
+                app.exit(0);
+                return;
+            }
+            let minutes = match id {
+                "save-length-1" => 1,
+                "save-length-2" => 2,
+                "save-length-3" => 3,
+                "save-length-5" => 5,
+                _ => return,
+            };
+            for (index, item) in items.iter().enumerate() {
+                let _ = item.set_checked([1, 2, 3, 5][index] == minutes);
+            }
+            let mut settings = ClipSettings::load(app);
+            settings.save_length_minutes = minutes;
+            if let Some(service) = app.try_state::<ClipBufferService>() {
+                match service.apply_settings(app, settings) {
+                    Ok(status) => {
+                        let _ = app.emit("clip-buffer-status", status);
+                    }
+                    Err(error) => {
+                        let _ = app.emit("clip-error", error);
+                    }
+                }
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
 }

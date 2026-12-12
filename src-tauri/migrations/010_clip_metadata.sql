@@ -1,0 +1,8 @@
+ALTER TABLE clips ADD COLUMN kind TEXT NOT NULL DEFAULT 'recording';
+ALTER TABLE clips ADD COLUMN parent_id TEXT REFERENCES clips(id) ON DELETE SET NULL;
+ALTER TABLE clips ADD COLUMN source_width INTEGER;
+ALTER TABLE clips ADD COLUMN source_height INTEGER;
+ALTER TABLE clips ADD COLUMN frame_mode TEXT NOT NULL DEFAULT 'fit';
+ALTER TABLE clips ADD COLUMN markers TEXT NOT NULL DEFAULT '[]';
+
+CREATE INDEX IF NOT EXISTS idx_clips_parent_id ON clips(parent_id);

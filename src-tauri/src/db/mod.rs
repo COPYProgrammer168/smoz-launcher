@@ -43,7 +43,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 11);
 
         let has_launch_effect: bool = conn
             .query_row(
@@ -96,7 +96,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 11);
 
         let has_launch_effect: bool = conn
             .query_row(

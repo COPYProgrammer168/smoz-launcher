@@ -1,10 +1,12 @@
 mod commands;
 mod db;
+pub mod clips;
 pub mod metrics;
 pub mod overlay;
+pub mod recording;
 pub mod state;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use tauri::Manager;
@@ -20,6 +22,11 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        if let Some(service) = app.try_state::<clips::ClipBufferService>() {
+                            if service.handle_shortcut(app, shortcut) {
+                                return;
+                            }
+                        }
                         if let Some(service) = app.try_state::<overlay::OverlayService>() {
                             service.handle_shortcut(app, shortcut);
                         }
@@ -31,30 +38,50 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let connection = db::open(data_dir.join("smoz.db")).map_err(std::io::Error::other)?;
-            commands::sessions::recover_stale(&connection);
+            let live_sessions = commands::launch::collect_live_sessions(&connection);
+            let keep_sessions = live_sessions
+                .iter()
+                .map(|session| session.session_id.clone())
+                .collect::<HashSet<_>>();
+            commands::sessions::recover_stale(&connection, &keep_sessions);
             commands::apps::recover_stale_app_sessions(&connection);
 
+            let running = live_sessions
+                .into_iter()
+                .map(|mut session| {
+                    session.track.session_id = session.session_id;
+                    (session.game_id, session.track)
+                })
+                .collect();
             app.manage(state::AppState {
                 db: Mutex::new(connection),
-                running: Mutex::new(HashMap::new()),
+                running: Mutex::new(running),
             });
             app.manage(metrics::MetricsService::new());
+            app.manage(recording::RecorderService::default());
+            app.manage(clips::ClipBufferService::new());
+            commands::tray::setup_tray(app.handle())?;
+            // Crash recovery: kill an orphaned clip encoder and wipe segments.
+            clips::buffer::recover_orphans(app.handle());
+            let clip_settings = clips::ClipSettings::load(app.handle());
+            if let Some(service) = app.try_state::<clips::ClipBufferService>() {
+                if let Some(error) = service.register_hotkey(app.handle(), &clip_settings) {
+                    eprintln!("[clips] hotkey unavailable: {error}");
+                }
+            }
             let overlay_settings = overlay::OverlayService::load_settings(app.handle());
             app.manage(overlay::OverlayService::new(overlay_settings));
             commands::launch::start_monitor(app.handle().clone());
             overlay::OverlayService::initialize(app.handle());
 
-            // Closing the launcher window must shut the app down completely.
-            // The hidden overlay window otherwise keeps the process alive, so
-            // it would linger in Task Manager after the user quits.
             if let Some(main_window) = app.get_webview_window("main") {
-                let handle = app.handle().clone();
+                let window = main_window.clone();
                 main_window.on_window_event(move |event| {
-                    if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                        if let Some(overlay) = handle.get_webview_window("overlay") {
-                            let _ = overlay.close();
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        if let Err(error) = window.minimize() {
+                            eprintln!("[window] failed to minimize after close request: {error}");
                         }
-                        handle.exit(0);
                     }
                 });
             }
@@ -122,6 +149,32 @@ pub fn run() {
             commands::metrics::get_latest_metrics,
             commands::metrics::get_metrics_diagnostics,
             commands::metrics::enable_fps_capture,
+        commands::recording::start_recording,
+        commands::recording::stop_recording,
+        commands::recording::get_recording_status,
+        commands::recordings::list_recordings,
+        commands::recordings::delete_recording,
+        commands::recordings::open_recording,
+        commands::recordings::reveal_recording,
+        clips::commands::clip_buffer_status,
+        clips::commands::clip_storage_usage,
+        clips::commands::clip_save,
+        clips::commands::clip_set_save_length,
+        clips::commands::clip_debug_state,
+        clips::commands::get_clip_settings,
+        clips::commands::set_clip_settings,
+        clips::commands::list_clips,
+        clips::commands::delete_clip,
+        clips::commands::toggle_clip_favorite,
+        clips::commands::open_clip,
+        clips::commands::trim_clip,
+        clips::commands::export_clip_edit,
+        clips::commands::save_clip_edit,
+        clips::commands::export_clip,
+        clips::commands::rename_clip,
+        clips::commands::recycle_clip,
+        clips::commands::copy_clip_file,
+        clips::commands::cleanup_clip_storage,
             overlay::get_overlay_status,
             overlay::set_overlay_settings,
             overlay::overlay_set_content_size,
@@ -130,6 +183,12 @@ pub fn run() {
         .expect("error while building SMOZ Launcher")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(recorder) = app_handle.try_state::<recording::RecorderService>() {
+                    let _ = recorder.stop(app_handle);
+                }
+                if let Some(clips) = app_handle.try_state::<clips::ClipBufferService>() {
+                    clips.stop(app_handle);
+                }
                 if let Some(overlay) = app_handle.try_state::<overlay::OverlayService>() {
                     overlay.shutdown(app_handle);
                 }

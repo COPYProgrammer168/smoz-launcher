@@ -15,6 +15,8 @@ pub struct Game {
     pub last_played: Option<String>,
     pub watch_process: Option<String>,
     pub install_folder: String,
+    #[serde(default)]
+    pub auto_record: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ pub struct GameInput {
     pub watch_process: Option<String>,
     #[serde(default)]
     pub install_folder: Option<String>,
+    #[serde(default)]
+    pub auto_record: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,4 +103,21 @@ pub struct SessionInput {
     pub started_at: String,
     pub ended_at: Option<String>,
     pub duration_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recording {
+    pub id: String,
+    pub game_id: Option<String>,
+    #[serde(default)]
+    pub game_name: Option<String>,
+    pub path: String,
+    pub mode: String,
+    pub auto: bool,
+    #[serde(default)]
+    pub audio: bool,
+    pub duration_seconds: i64,
+    pub size_bytes: i64,
+    pub created_at: String,
 }

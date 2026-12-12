@@ -18,6 +18,8 @@ import {
 } from "../lib/overlay";
 import {
   db,
+  type ClipBufferStatus,
+  type ClipSettings,
   type MetricsDiagnostics,
   type MetricsStatus,
   type UpdateInfo,
@@ -38,8 +40,14 @@ import {
   setSplashEffects as saveSplashEffects,
 } from "../lib/splashPrefs";
 
-const OVERLAY_ANCHORS: Array<{ value: OverlayAnchor; label: string; position: string }> = [
-  { value: "top_left", label: "Top left", position: "items-start justify-start" },
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+}
+
+const OVERLAY_ANCHORS: Array<{ value: OverlayAnchor; label: string; position: string }> = [  { value: "top_left", label: "Top left", position: "items-start justify-start" },
   { value: "top_center", label: "Top center", position: "items-start justify-center" },
   { value: "top_right", label: "Top right", position: "items-start justify-end" },
   { value: "center_left", label: "Center left", position: "items-center justify-start" },
@@ -172,6 +180,11 @@ export default function SettingsPage() {
   const [startupEnabled, setStartupEnabled] = useState(false);
   const [startupBusy, setStartupBusy] = useState(false);
   const [startupMessage, setStartupMessage] = useState<string | null>(null);
+  const [clipSettings, setClipSettings] = useState<ClipSettings | null>(null);
+  const [clipStatus, setClipStatus] = useState<ClipBufferStatus | null>(null);
+  const [clipBusy, setClipBusy] = useState(false);
+  const [clipMessage, setClipMessage] = useState<string | null>(null);
+  const [clipStorage, setClipStorage] = useState<[number, number]>([0, 0]);
   const overlayDirtyRef = useRef(false);
 
   useEffect(() => {
@@ -198,6 +211,44 @@ export default function SettingsPage() {
     return () => {
       cancelled = true;
       unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const [settings, status] = await Promise.all([
+          db.getClipSettings(),
+          db.clipBufferStatus(),
+        ]);
+        if (!cancelled) {
+          setClipSettings(settings);
+          setClipStatus(status);
+        }
+      } catch {
+        // Clip settings are optional; leave the section in its loading state.
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => {
+      void db.clipBufferStatus().then((status) => {
+        if (!cancelled) setClipStatus(status);
+      }).catch(() => {});
+    }, 3000);
+    // Storage usage walks the clips folder, so refresh it far less often.
+    const storageTimer = window.setInterval(() => {
+      void db.clipStorageUsage().then((usage) => {
+        if (!cancelled) setClipStorage(usage);
+      }).catch(() => {});
+    }, 30_000);
+    void db.clipStorageUsage().then((usage) => {
+      if (!cancelled) setClipStorage(usage);
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.clearInterval(storageTimer);
     };
   }, []);
 
@@ -362,8 +413,41 @@ export default function SettingsPage() {
     }
   };
 
-  const exportBackup = async () => {
-    setBackupBusy("export");
+  // --- Clips -------------------------------------------------------------
+  const saveClipSettings = async (patch: Partial<ClipSettings>) => {
+    if (!clipSettings) return;
+    const next = { ...clipSettings, ...patch };
+    setClipSettings(next);
+    setClipBusy(true);
+    setClipMessage(null);
+    try {
+      const status = await db.setClipSettings(next);
+      setClipStatus(status);
+      void db.clipStorageUsage().then(setClipStorage).catch(() => {});
+      if (status.hotkeyError) setClipMessage(status.hotkeyError);
+    } catch (error) {
+      setClipMessage(String(error));
+    } finally {
+      setClipBusy(false);
+    }
+  };
+
+  const testClip = async () => {
+    setClipBusy(true);
+    setClipMessage(null);
+    try {
+      const clip = await db.clipSave(15, 0);
+      setClipMessage(
+        `Saved ${clip.path.split(/[\\/]/).pop()} — ${clip.durationS.toFixed(1)}s, ${formatBytes(clip.sizeBytes)}`,
+      );
+    } catch (error) {
+      setClipMessage(String(error));
+    } finally {
+      setClipBusy(false);
+    }
+  };
+
+  const exportBackup = async () => {    setBackupBusy("export");
     setBackupStatus(null);
     try {
       const path = await pickBackupSave();
@@ -438,6 +522,410 @@ export default function SettingsPage() {
           Local preferences for SMOZ Launcher
         </p>
       </header>
+
+      <HudFrame label="clips // instant replay" className="mt-5">
+        <GlassCard>
+          <div className="flex items-start gap-4">
+            <Zap size={22} strokeWidth={1.3} className="mt-0.5 shrink-0 text-[color:var(--accent-soft)]" />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <p className="font-hud text-[12px] uppercase tracking-[0.22em] text-[color:var(--accent-soft)]">
+                    Instant replay
+                  </p>
+                  <p className="mt-1 max-w-xl text-xs leading-relaxed text-hud-muted">
+                    Keeps a rolling game buffer while a SMOZ game session is active. The save
+                    length can be changed without restarting capture.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Enable instant replay"
+                  aria-checked={clipSettings?.enabled ?? false}
+                  disabled={!clipSettings || clipBusy}
+                  onClick={() => void saveClipSettings({ enabled: !(clipSettings?.enabled ?? false) })}
+                  className={`relative h-7 w-14 shrink-0 rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    clipSettings?.enabled
+                      ? "border-[color:var(--accent-soft)]/60 bg-[color:var(--accent-soft)]/25"
+                      : "border-[color:var(--border-gold)] bg-white/[0.04]"
+                  }`}
+                >
+                  <span
+                    className={`absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full transition-all ${
+                      clipSettings?.enabled
+                        ? "left-8 bg-[color:var(--accent-soft)]"
+                        : "left-1.5 bg-white/50"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {clipSettings && (
+                <div className="mt-5 space-y-5 border-t border-[color:var(--border-gold)] pt-4">
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Save selected length hotkey
+                      </p>
+                      <HotkeyRecorder
+                        value={clipSettings.hotkey}
+                        onChange={(hotkey) => void saveClipSettings({ hotkey })}
+                        disabled={clipBusy}
+                        allowClear
+                        placeholder="Press a key (e.g. F8)"
+                      />
+                      <p className="mt-1 text-[11px] leading-relaxed text-hud-muted/80">
+                        Default F8. Saves the selected length plus post-roll.
+                      </p>
+                      {clipStatus?.hotkeyError && (
+                        <p className="mt-1 font-hud text-[11px] text-[#FF8C9A]">
+                          {clipStatus.hotkeyError}
+                        </p>
+                      )}
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Save 5 min hotkey (optional)
+                      </p>
+                      <HotkeyRecorder
+                        value={clipSettings.save5MinHotkey}
+                        onChange={(save5MinHotkey) =>
+                          void saveClipSettings({ save5MinHotkey })
+                        }
+                        disabled={clipBusy}
+                        allowClear
+                        placeholder="Unset"
+                      />
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Bookmark hotkey
+                      </p>
+                      <HotkeyRecorder
+                        value={clipSettings.bookmarkHotkey}
+                        onChange={(bookmarkHotkey) =>
+                          void saveClipSettings({ bookmarkHotkey })
+                        }
+                        disabled={clipBusy}
+                        allowClear
+                        placeholder="Shift+F8"
+                      />
+                      <p className="mt-1 text-[11px] leading-relaxed text-hud-muted/80">
+                        Adds a marker to the next saved replay.
+                      </p>
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Clips folder
+                      </p>
+                      <TextInput
+                        value={clipSettings.clipsFolder}
+                        placeholder="Videos\SMOZ Launcher\Clips"
+                        onChange={(event) =>
+                          setClipSettings({ ...clipSettings, clipsFolder: event.target.value })
+                        }
+                        onBlur={() => void saveClipSettings({ clipsFolder: clipSettings.clipsFolder })}
+                      />
+                      <p className="mt-1 text-[11px] leading-relaxed text-hud-muted/80">
+                        Leave empty to use your Videos folder.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Bitrate ({clipSettings.bitrateMbps} Mbps)
+                      </p>
+                      <input
+                        type="range"
+                        min={8}
+                        max={20}
+                        step={1}
+                        value={clipSettings.bitrateMbps}
+                        onChange={(event) =>
+                          setClipSettings({
+                            ...clipSettings,
+                            bitrateMbps: Number(event.target.value),
+                          })
+                        }
+                        onPointerUp={() =>
+                          void saveClipSettings({ bitrateMbps: clipSettings.bitrateMbps })
+                        }
+                        className="mt-3 w-full accent-[color:var(--accent-soft)]"
+                      />
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Save last
+                      </p>
+                      <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Save last">
+                        {[1, 2, 3, 5].map((minutes) => (
+                          <button
+                            key={minutes}
+                            type="button"
+                            role="radio"
+                            aria-checked={clipSettings.saveLengthMinutes === minutes}
+                            disabled={clipBusy}
+                            onClick={() =>
+                              void saveClipSettings({ saveLengthMinutes: minutes })
+                            }
+                            className={`rounded border px-3 py-2 font-hud text-[11px] uppercase tracking-[0.12em] transition disabled:opacity-50 ${
+                              clipSettings.saveLengthMinutes === minutes
+                                ? "border-[color:var(--accent-soft)]/70 bg-[color:var(--accent-soft)]/15 text-[color:var(--accent-soft)]"
+                                : "border-[color:var(--border-gold)] text-hud-muted hover:text-white"
+                            }`}
+                          >
+                            {minutes} min
+                          </button>
+                        ))}
+                      </div>
+                      {(() => {
+                        const minutes = Math.max(
+                          clipSettings.saveLengthMinutes,
+                          clipSettings.save5MinHotkey.trim() ? 5 : 0,
+                        );
+                        const seconds = minutes * 60 + clipSettings.postRollSeconds;
+                        const estimate = (clipSettings.bitrateMbps * 1_000_000 * seconds * 1.2) / 8;
+                        return (
+                          <p className="mt-2 text-[11px] leading-relaxed text-hud-muted/80">
+                            Estimated ring use: {formatBytes(estimate)} (includes 20% margin)
+                          </p>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-3">
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Clip audio
+                      </p>
+                      <Select
+                        value={clipSettings.audioMode}
+                        onChange={(value) =>
+                          void saveClipSettings({
+                            audioMode: value as ClipSettings["audioMode"],
+                          })
+                        }
+                        options={[
+                          { value: "off", label: "No audio" },
+                          { value: "system", label: "System audio" },
+                          { value: "game_only", label: "Game only" },
+                        ]}
+                      />
+                      <p className="mt-1 text-[10px] leading-relaxed text-hud-muted/70">
+                        Game-only uses process loopback (Windows 10 2004+) and falls back to
+                        system audio if unavailable.
+                      </p>
+                    </div>
+                    <div className="space-y-2">
+                      <label className="flex items-center gap-2 font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 accent-[color:var(--accent-soft)]"
+                          checked={clipSettings.microphone}
+                          onChange={(event) =>
+                            void saveClipSettings({ microphone: event.target.checked })
+                          }
+                        />
+                        Microphone track
+                      </label>
+                      <p className="text-[10px] leading-relaxed text-hud-muted/70">
+                        Saved as a separate audio track.
+                      </p>
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Mic level ({Math.round(clipSettings.microphoneLevel * 100)}%)
+                      </p>
+                      <input
+                        type="range"
+                        min={0}
+                        max={2}
+                        step={0.05}
+                        value={clipSettings.microphoneLevel}
+                        disabled={!clipSettings.microphone}
+                        onChange={(event) =>
+                          setClipSettings({
+                            ...clipSettings,
+                            microphoneLevel: Number(event.target.value),
+                          })
+                        }
+                        onPointerUp={() =>
+                          void saveClipSettings({
+                            microphoneLevel: clipSettings.microphoneLevel,
+                          })
+                        }
+                        className="mt-3 w-full accent-[color:var(--accent-soft)] disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-3">
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Hardware H.264 encoder
+                      </p>
+                      <Select
+                        value={clipSettings.encoder}
+                        onChange={(value) =>
+                          void saveClipSettings({ encoder: value as ClipSettings["encoder"] })
+                        }
+                        options={[
+                          { value: "auto", label: "Auto" },
+                          { value: "nvenc", label: "NVIDIA NVENC" },
+                          { value: "quick_sync", label: "Intel Quick Sync" },
+                          { value: "amf", label: "AMD AMF" },
+                        ]}
+                      />
+                      <p className="mt-1 text-[10px] text-hud-muted/70">
+                        Replay output is always 1920×1080 at 60 fps.
+                      </p>
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Frame mode
+                      </p>
+                      <Select
+                        value={clipSettings.frameMode}
+                        onChange={(value) =>
+                          void saveClipSettings({ frameMode: value as ClipSettings["frameMode"] })
+                        }
+                        options={[
+                          { value: "fit", label: "Fit" },
+                          { value: "crop", label: "Crop" },
+                          { value: "stretch", label: "Stretch (not recommended)" },
+                        ]}
+                      />
+                      <p className="mt-1 text-[10px] text-hud-muted/70">
+                        Fit keeps the full game image; Crop fills the canvas.
+                      </p>
+                    </div>
+                    <div className={clipSettings.frameMode === "fit" ? "" : "opacity-50"}>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Fit background
+                      </p>
+                      <Select
+                        value={clipSettings.fitBackground}
+                        disabled={clipSettings.frameMode !== "fit"}
+                        onChange={(value) =>
+                          void saveClipSettings({
+                            fitBackground: value as ClipSettings["fitBackground"],
+                          })
+                        }
+                        options={[
+                          { value: "blur", label: "Blurred, dimmed copy" },
+                          { value: "black", label: "Black bars" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-3">
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Post-roll ({clipSettings.postRollSeconds}s)
+                      </p>
+                      <input
+                        type="range"
+                        min={0}
+                        max={10}
+                        step={1}
+                        value={clipSettings.postRollSeconds}
+                        onChange={(event) =>
+                          setClipSettings({
+                            ...clipSettings,
+                            postRollSeconds: Number(event.target.value),
+                          })
+                        }
+                        onPointerUp={() =>
+                          void saveClipSettings({ postRollSeconds: clipSettings.postRollSeconds })
+                        }
+                        className="mt-3 w-full accent-[color:var(--accent-soft)]"
+                      />
+                    </div>
+                    <div>
+                      <p className="mb-1 font-hud text-[10px] uppercase tracking-[0.18em] text-hud-muted">
+                        Max storage ({clipSettings.maxStorageGb} GB)
+                      </p>
+                      <input
+                        type="range"
+                        min={1}
+                        max={100}
+                        step={1}
+                        value={clipSettings.maxStorageGb}
+                        onChange={(event) =>
+                          setClipSettings({
+                            ...clipSettings,
+                            maxStorageGb: Number(event.target.value),
+                          })
+                        }
+                        onPointerUp={() =>
+                          void saveClipSettings({ maxStorageGb: clipSettings.maxStorageGb })
+                        }
+                        className="mt-3 w-full accent-[color:var(--accent-soft)]"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="flex items-center gap-2 font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 accent-[color:var(--accent-soft)]"
+                          checked={clipSettings.includeOverlay}
+                          onChange={(event) =>
+                            void saveClipSettings({ includeOverlay: event.target.checked })
+                          }
+                        />
+                        Include HUD overlay in saved clips
+                      </label>
+                      <p className="font-hud text-[10px] leading-relaxed text-hud-muted/70">
+                        The HUD stays visible over the game. When enabled, it is also captured in saved clips.
+                      </p>
+                      <label className="flex items-center gap-2 font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 accent-[color:var(--accent-soft)]"
+                          checked={clipSettings.saveSound}
+                          onChange={(event) =>
+                            void saveClipSettings({ saveSound: event.target.checked })
+                          }
+                        />
+                        Play a sound on save
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 border-t border-[color:var(--border-gold)] pt-4">
+                    <GlowButton
+                      size="sm"
+                      disabled={clipBusy || !clipStatus?.running}
+                      onClick={() => void testClip()}
+                    >
+                      {clipBusy ? "Saving..." : "Test clip"}
+                    </GlowButton>
+                    <span className="font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+                      Buffer: {clipStatus?.state ?? "unknown"} · {clipStatus?.segments ?? 0} segments ·{" "}
+                      {(clipStatus?.bufferedSeconds ?? 0).toFixed(0)}s ·{" "}
+                      {clipStatus?.encoder ?? "no encoder"}
+                    </span>
+                    <span className="font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+                      Disk: {formatBytes(clipStorage[0])} /{" "}
+                      {formatBytes(clipStorage[1])}
+                    </span>
+                  </div>
+                  {clipMessage && (
+                    <p className="break-words font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted">
+                      {clipMessage}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </GlassCard>
+      </HudFrame>
 
       <HudFrame label="artwork // provider" className="mt-8">
         <GlassCard>

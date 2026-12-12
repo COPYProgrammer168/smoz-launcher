@@ -1,6 +1,6 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Dices, FolderSearch, Plus, Search, Star } from "lucide-react";
+import { Dices, Film, FolderSearch, Plus, Search, Star } from "lucide-react";
 import GameCard from "../components/GameCard";
 import GameModal from "../components/GameModal";
 import ScanFolderModal from "../components/ScanFolderModal";
@@ -25,6 +25,9 @@ export default function LibraryPage() {
   const [gpuAdapters, setGpuAdapters] = useState<GpuAdapter[]>([]);
   const [gpuModes, setGpuModes] = useState<Record<string, GpuMode | undefined>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [clipCounts, setClipCounts] = useState<
+    Record<string, { recordings: number; clips: number }>
+  >({});
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<Sort>("recent");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
@@ -42,6 +45,14 @@ export default function LibraryPage() {
       setGames(list);
       const entries = await Promise.all(list.map(async (game) => [game.id, await db.totalPlaytime(game.id)] as const));
       setTotals(Object.fromEntries(entries));
+      const clips = await db.listClips().catch(() => []);
+      const counts: Record<string, { recordings: number; clips: number }> = {};
+      for (const clip of clips) {
+        if (!clip.gameId) continue;
+        const entry = (counts[clip.gameId] ??= { recordings: 0, clips: 0 });
+        entry[clip.kind === "recording" ? "recordings" : "clips"] += 1;
+      }
+      setClipCounts(counts);
       const [preferences, adapters] = await Promise.all([
         gpu.getBulk(list.map((game) => game.exePath)).catch(() => []),
         gpu.list().catch(() => []),
@@ -221,6 +232,20 @@ export default function LibraryPage() {
                 <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-hud text-[12px] uppercase tracking-[0.16em] text-hud-muted">
                   <span>Total playtime · {formatDuration(totals[selected.id] ?? 0)}</span>
                   <span>Last played · {formatRelative(selected.lastPlayed)}</span>
+                  {clipCounts[selected.id] ? (
+                    <span className="inline-flex items-center gap-1 text-[color:var(--accent-soft)]">
+                      <Film size={11} />
+                      {clipCounts[selected.id].recordings} recording
+                      {clipCounts[selected.id].recordings === 1 ? "" : "s"} /{" "}
+                      {clipCounts[selected.id].clips} clip
+                      {clipCounts[selected.id].clips === 1 ? "" : "s"}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[color:var(--accent-soft)]">
+                      <Film size={11} />
+                      0 recordings / 0 clips
+                    </span>
+                  )}
                 </div>
                 {selectedGpuMode && (
                   <div className="mt-3">

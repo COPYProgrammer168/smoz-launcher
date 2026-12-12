@@ -274,8 +274,44 @@ impl OverlayService {
             .unwrap_or_default()
     }
 
-    pub fn session_started(&self, app: &AppHandle) {
-        let settings = self.settings();
+    /// Excludes (or re-includes) the overlay window from screen capture.
+    ///
+    /// Uses `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so DDAGrab /
+    /// Windows Graphics Capture never records the overlay unless the user asked
+    /// for it. Failures are non-fatal (older Windows builds, unusual drivers).
+    pub fn set_capture_excluded(&self, app: &AppHandle, excluded: bool) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+            };
+
+            let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+                return;
+            };
+            let Ok(hwnd) = window.hwnd() else {
+                return;
+            };
+            let affinity = if excluded {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            let result = unsafe {
+                SetWindowDisplayAffinity(HWND(hwnd.0 as *mut core::ffi::c_void), affinity)
+            };
+            if let Err(error) = result {
+                eprintln!("[overlay] could not set capture affinity: {error}");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (app, excluded);
+        }
+    }
+
+    pub fn session_started(&self, app: &AppHandle) {        let settings = self.settings();
         if settings.enabled && settings.auto_show {
             self.desired_visible.store(true, Ordering::Relaxed);
             self.clear_hide_deadline();
@@ -284,8 +320,7 @@ impl OverlayService {
         self.publish_status(app);
     }
 
-    pub fn session_finished(&self, app: &AppHandle) {
-        self.desired_visible.store(false, Ordering::Relaxed);
+    pub fn session_finished(&self, app: &AppHandle) {        self.desired_visible.store(false, Ordering::Relaxed);
         self.clear_hide_deadline();
         self.refresh(app);
         self.publish_status(app);

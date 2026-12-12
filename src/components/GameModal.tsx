@@ -47,6 +47,7 @@ export default function GameModal({
   const [runAsAdmin, setRunAsAdmin] = useState(game?.runAsAdmin ?? false);
   const [watchProcess, setWatchProcess] = useState(game?.watchProcess ?? "");
   const [installFolder, setInstallFolder] = useState(game?.installFolder ?? "");
+  const [autoRecord, setAutoRecord] = useState(game?.autoRecord ?? false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [gpuMode, setGpuMode] = useState<GpuMode | "">("");
@@ -185,6 +186,7 @@ export default function GameModal({
         runAsAdmin,
         watchProcess: watchProcess.trim() || null,
         installFolder: installFolder.trim() || null,
+        autoRecord,
       };
       const saved = game ? await db.updateGame(game.id, input) : await db.createGame(input);
       onSaved(saved);
@@ -295,6 +297,15 @@ export default function GameModal({
                   onChange={(event) => setRunAsAdmin(event.target.checked)}
                 />
                 Run as administrator
+              </label>
+              <label className="flex items-center gap-2 font-hud text-[12px] uppercase tracking-[0.14em] text-hud-muted">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-[color:var(--accent-soft)]"
+                  checked={autoRecord}
+                  onChange={(event) => setAutoRecord(event.target.checked)}
+                />
+                Auto-record this game
               </label>
             </div>
 

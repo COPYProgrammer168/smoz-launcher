@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { useNavigate } from "react-router-dom";
 import {
   Activity,
   CalendarDays,
   Clock,
   Flame,
   Gamepad2,
+  Film,
   Loader2,
   Sparkles,
   Trophy,
@@ -27,7 +29,7 @@ import {
 import GlassCard from "../components/GlassCard";
 import HudFrame from "../components/HudFrame";
 import { cn } from "../lib/cn";
-import { db, type StatsSnapshot } from "../lib/db";
+import { db, type Clip, type StatsSnapshot } from "../lib/db";
 import { formatDate, formatDuration, formatHours } from "../lib/format";
 
 type Range = "7d" | "30d" | "all";
@@ -77,10 +79,33 @@ function SummaryCard({
 }
 
 export default function StatsPage() {
+  const navigate = useNavigate();
   const [range, setRange] = useState<Range>("7d");
   const [stats, setStats] = useState<StatsSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [clips, setClips] = useState<Clip[]>([]);
+
+  useEffect(() => {
+    void db
+      .listClips()
+      .then(setClips)
+      .catch(() => setClips([]));
+  }, []);
+
+  const clipsBySession = useMemo(() => {
+    const grouped = new Map<string, Clip[]>();
+    for (const clip of clips) {
+      if (!clip.sessionId) continue;
+      const list = grouped.get(clip.sessionId) ?? [];
+      list.push(clip);
+      grouped.set(clip.sessionId, list);
+    }
+    for (const list of grouped.values()) {
+      list.sort((a, b) => a.offsetInSessionS - b.offsetInSessionS);
+    }
+    return grouped;
+  }, [clips]);
 
   const load = useCallback(async (value: Range) => {
     setLoading(true);
@@ -415,6 +440,35 @@ export default function StatsPage() {
                     </li>
                   ))}
                 </ul>
+              </HudFrame>
+
+              <HudFrame label="clips // session markers">
+                {clips.length === 0 ? (
+                  <p className="font-hud text-[11px] uppercase tracking-[0.13em] text-hud-muted/70">
+                    No clips saved yet.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {clips.slice(0, 6).map((clip) => (
+                      <li key={clip.id} className="flex items-center gap-2">
+                        <Film size={12} className="shrink-0 text-[color:var(--accent-soft)]" />
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/clips?clipId=${encodeURIComponent(clip.id)}`)}
+                          className="min-w-0 flex-1 truncate text-left font-hud text-[12px] text-white/85 transition hover:text-[color:var(--accent-soft)]"
+                          title={clip.path}
+                        >
+                          {clip.gameName ?? "Clip"} · {formatDate(clip.createdAt)}
+                        </button>
+                        <span className="shrink-0 font-mono text-[11px] text-hud-muted">
+                          {clipsBySession.get(clip.sessionId ?? "")?.length
+                            ? `${clip.offsetInSessionS}s`
+                            : `${clip.durationS.toFixed(0)}s`}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </HudFrame>
 
               <HudFrame label="records // archive">

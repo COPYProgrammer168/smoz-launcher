@@ -496,6 +496,12 @@ fn finish_and_emit(app: &AppHandle, state: &AppState, id: &str) -> Option<(Strin
     if let Ok(conn) = db::lock_mutex(&state.db) {
         session_db::finish(&conn, &track.session_id, seconds);
     }
+    if let Some(recorder) = app.try_state::<crate::recording::RecorderService>() {
+        let _ = recorder.stop_for_game(app, &track.game_id);
+    }
+    if let Some(clips) = app.try_state::<crate::clips::ClipBufferService>() {
+        clips.stop_for_game(app, &track.game_id);
+    }
     let _ = app.emit(
         "session-ended",
         SessionEvent {
@@ -601,12 +607,15 @@ pub fn launch_game(
             TrackedGame {
                 game_id: id.clone(),
                 session_id: session.id.clone(),
+                game_name: game.name.clone(),
                 root_pid,
                 job_handle,
                 exe_name,
                 watch_process: watch_process.clone(),
                 baseline,
                 install_folder,
+                auto_record: game.auto_record,
+                auto_record_started: false,
                 started_at: session.started_at.clone(),
                 last_heartbeat: Instant::now(),
                 game_seen: false,
@@ -650,6 +659,130 @@ fn query_game(conn: &rusqlite::Connection, id: &str) -> Option<Game> {
     .ok()
 }
 
+/// A session that was still open when the launcher exited, whose game process
+/// is still alive after the restart.
+pub(crate) struct LiveSession {
+    pub game_id: String,
+    pub session_id: String,
+    pub track: TrackedGame,
+}
+
+/// Finds open sessions whose game is still running and rebuilds tracking state
+/// for them, keeping the ORIGINAL session id and start time so playtime is not
+/// reset by a launcher restart.
+///
+/// Sessions whose game is really gone are left alone; `recover_stale` closes
+/// them with the last heartbeat duration.
+pub(crate) fn collect_live_sessions(conn: &rusqlite::Connection) -> Vec<LiveSession> {
+    let open: Vec<(String, String, String)> = match conn.prepare(
+        "SELECT id, game_id, started_at FROM sessions WHERE ended_at IS NULL ORDER BY started_at ASC",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    if open.is_empty() {
+        return Vec::new();
+    }
+
+    let snap = process_snapshot();
+    let mut live = Vec::new();
+    let mut attached_games: HashSet<String> = HashSet::new();
+
+    for (session_id, game_id, started_at) in open {
+        if !attached_games.insert(game_id.clone()) {
+            continue;
+        }
+        let Some(game) = query_game(conn, &game_id) else {
+            continue;
+        };
+
+        let exe_name = Path::new(&game.exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("game.exe")
+            .to_string();
+        let watch_process = game
+            .watch_process
+            .as_deref()
+            .map(normalize_watch)
+            .filter(|s| !s.is_empty());
+
+        // Find a live process for this game. The watch process (the real game
+        // behind a launcher) wins; otherwise match the game exe itself.
+        let mut primary_pid: Option<u32> = None;
+        let mut game_pids: HashSet<u32> = HashSet::new();
+        if let Some(watch) = &watch_process {
+            for (pid, (_, name)) in snap.iter() {
+                if name.eq_ignore_ascii_case(watch) {
+                    primary_pid = Some(*pid);
+                    game_pids.insert(*pid);
+                    break;
+                }
+            }
+        }
+        if primary_pid.is_none() {
+            for (pid, (_, name)) in snap.iter() {
+                if name.eq_ignore_ascii_case(&exe_name) {
+                    primary_pid = Some(*pid);
+                    game_pids.insert(*pid);
+                    break;
+                }
+            }
+        }
+        let Some(primary_pid) = primary_pid else {
+            // Game is really gone; the stale sweep will close this session.
+            continue;
+        };
+
+        let mut tracked_pids = game_pids.clone();
+        tracked_pids.insert(primary_pid);
+
+        eprintln!(
+            "[session] re-attached game={game_id} session={session_id} pid={primary_pid} elapsed={}s",
+            session_db::elapsed_seconds(&started_at)
+        );
+
+        live.push(LiveSession {
+            session_id,
+            game_id: game_id.clone(),
+            track: TrackedGame {
+                game_id,
+                session_id: String::new(), // filled by caller from LiveSession
+                game_name: game.name,
+                root_pid: Some(primary_pid),
+                job_handle: None,
+                exe_name,
+                watch_process: watch_process.clone(),
+                // The live processes ARE the game; nothing is "pre-existing".
+                baseline: HashSet::new(),
+                install_folder: if game.install_folder.trim().is_empty() {
+                    derive_install_folder(&game.exe_path).to_string()
+                } else {
+                    game.install_folder
+                },
+                auto_record: game.auto_record,
+                // Allow auto-record to pick the session back up mid-play.
+                auto_record_started: false,
+                started_at,
+                last_heartbeat: Instant::now(),
+                game_seen: true,
+                watch_seen: watch_process.is_some(),
+                last_game_seen: Instant::now(),
+                tracked_pids,
+                game_pids,
+                game_primary_pid: Some(primary_pid),
+            },
+        });
+    }
+
+    live
+}
+
 #[tauri::command]
 pub fn active_sessions(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     Ok(state
@@ -685,6 +818,108 @@ pub fn end_active_session(
 // Monitor thread
 // ---------------------------------------------------------------------------
 
+fn maybe_start_clip_buffer(app: &AppHandle) {
+    let Some(clips) = app.try_state::<crate::clips::ClipBufferService>() else {
+        return;
+    };
+    let settings = crate::clips::ClipSettings::load(app);
+    if !settings.enabled {
+        // Disabling clips mid-session must tear the buffer down.
+        if clips.is_running() {
+            clips.stop(app);
+        }
+        return;
+    }
+    if clips.is_running() {
+        return;
+    }
+
+    let state = app.state::<AppState>();
+    let candidate: Option<(String, String, String, Option<u32>)> = {
+        let Ok(running) = state.running.lock() else {
+            return;
+        };
+        running.values().find_map(|track| {
+            let pid = track
+                .game_primary_pid
+                .or(track.root_pid)
+                .or_else(|| track.game_pids.iter().next().copied());
+            let pid = pid?;
+            Some((
+                track.game_id.clone(),
+                track.game_name.clone(),
+                track.session_id.clone(),
+                Some(pid),
+            ))
+        })
+    };
+
+    if let Some((game_id, game_name, session_id, pid)) = candidate {
+        clips.start_for_session(app, &game_id, &game_name, &session_id, pid);
+    }
+}
+
+fn maybe_start_auto_record(app: &AppHandle) {    let Some(recorder) = app.try_state::<crate::recording::RecorderService>() else {
+        return;
+    };
+    if recorder.is_active() {
+        return;
+    }
+
+    let state = app.state::<AppState>();
+    let candidates: Vec<(String, String, Option<u32>, bool)> = {
+        let Ok(running) = state.running.lock() else {
+            return;
+        };
+        running
+            .values()
+            .map(|track| {
+                let pid = track.game_primary_pid.or_else(|| {
+                    if track.watch_process.is_none() {
+                        track.root_pid
+                    } else {
+                        None
+                    }
+                });
+                (
+                    track.game_id.clone(),
+                    track.game_name.clone(),
+                    pid,
+                    track.auto_record && !track.auto_record_started,
+                )
+            })
+            .collect()
+    };
+
+    for (game_id, game_name, pid, eligible) in candidates {
+        if !eligible {
+            continue;
+        }
+        let Some(pid) = pid else {
+            continue;
+        };
+        let input = crate::recording::StartRecordingInput {
+            mode: crate::recording::CaptureMode::Game,
+            monitor_index: None,
+            target_pid: Some(pid),
+            fps: None,
+            name: Some(game_name),
+            game_id: Some(game_id.clone()),
+            auto: true,
+            include_audio: Some(true),
+        };
+        if recorder.start(app, input).is_ok() {
+            eprintln!("[recording] auto-record started for game={game_id} pid={pid}");
+            if let Ok(mut running) = state.running.lock() {
+                if let Some(track) = running.get_mut(&game_id) {
+                    track.auto_record_started = true;
+                }
+            }
+        }
+        break;
+    }
+}
+
 pub fn start_monitor(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
@@ -697,8 +932,18 @@ pub fn start_monitor(app: AppHandle) {
             // No active games - clean up PresentMon and ETW sessions
             app.state::<crate::metrics::MetricsService>()
                 .sync_lifecycle(&app);
+            if let Some(clips) = app.try_state::<crate::clips::ClipBufferService>() {
+                if clips.is_running() {
+                    clips.stop(&app);
+                }
+            }
             continue;
         }
+        maybe_start_clip_buffer(&app);
+        if let Some(clips) = app.try_state::<crate::clips::ClipBufferService>() {
+            clips.tick(&app);
+        }
+        maybe_start_auto_record(&app);
         let snap = process_snapshot();
 
         for id in ids {

@@ -13,6 +13,7 @@ export interface Game {
   lastPlayed: string | null;
   watchProcess: string | null;
   installFolder: string;
+  autoRecord: boolean;
 }
 
 export interface GameInput {
@@ -25,10 +26,138 @@ export interface GameInput {
   runAsAdmin?: boolean | null;
   watchProcess?: string | null;
   installFolder?: string | null;
+  autoRecord?: boolean | null;
 }
 
-export interface WorkApp {
+export type RecordingMode = "monitor" | "game";
+
+export interface Recording {
   id: string;
+  gameId: string | null;
+  gameName: string | null;
+  path: string;
+  mode: RecordingMode;
+  auto: boolean;
+  audio: boolean;
+  durationSeconds: number;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface RecordingStatus {
+  id: string | null;
+  gameId: string | null;
+  auto: boolean;
+  audio: boolean;
+  active: boolean;
+  path: string | null;
+  mode: RecordingMode | null;
+  startedAt: string | null;
+  durationSeconds: number;
+  sizeBytes: number;
+  encoder: string | null;
+  error: string | null;
+}
+
+export interface StartRecordingInput {
+  mode: RecordingMode;
+  gameId?: string | null;
+  monitorIndex?: number | null;
+  targetPid?: number | null;
+  fps?: number | null;
+  name?: string | null;
+  auto?: boolean;
+  includeAudio?: boolean | null;
+}
+
+export type ClipEncoder = "auto" | "nvenc" | "quick_sync" | "amf" | "cpu";
+export type ClipCaptureMode = "game_window" | "monitor";
+
+export type ClipAudioMode = "off" | "system" | "game_only";
+export type ClipFrameMode = "fit" | "crop" | "stretch";
+export type ClipFitBackground = "blur" | "black";
+export type ClipKind = "recording" | "clip";
+
+export interface ClipEditSegment {
+  clipId: string;
+  startSeconds: number;
+  endSeconds: number;
+}
+
+export interface ClipEditDecision {
+  segments: ClipEditSegment[];
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+  muted: boolean;
+}
+
+export interface ClipSettings {
+  version: number;
+  enabled: boolean;
+  height: number;
+  fps: number;
+  bitrateMbps: number;
+  encoder: ClipEncoder;
+  saveLengthMinutes: number;
+  postRollSeconds: number;
+  clipsFolder: string;
+  maxStorageGb: number;
+  captureMode: ClipCaptureMode;
+  includeOverlay: boolean;
+  hotkey: string;
+  save5MinHotkey: string;
+  bookmarkHotkey: string;
+  saveSound: boolean;
+  audioMode: ClipAudioMode;
+  microphone: boolean;
+  microphoneLevel: number;
+  frameMode: ClipFrameMode;
+  fitBackground: ClipFitBackground;
+}
+
+export type ClipBufferState = "idle" | "starting" | "running" | "error";
+
+export interface ClipBufferStatus {
+  state: ClipBufferState;
+  running: boolean;
+  gameId: string | null;
+  gameName: string | null;
+  sessionId: string | null;
+  segments: number;
+  bufferedSeconds: number;
+  bufferedBytes: number;
+  encoder: string | null;
+  message: string | null;
+  hotkeyError: string | null;
+  storageBytes: number;
+  maxStorageBytes: number;
+  saveLengthMinutes: number;
+  frameMode: ClipFrameMode;
+  fitBackground: ClipFitBackground;
+}
+
+export interface Clip {
+  id: string;
+  gameId: string | null;
+  gameName: string | null;
+  sessionId: string | null;
+  path: string;
+  thumbPath: string | null;
+  durationS: number;
+  sizeBytes: number;
+  offsetInSessionS: number;
+  favorite: boolean;
+  createdAt: string;
+  kind: ClipKind;
+  parentId: string | null;
+  sourceWidth: number | null;
+  sourceHeight: number | null;
+  frameMode: ClipFrameMode;
+  markers: number[];
+  edit: ClipEditDecision | null;
+}
+
+export interface WorkApp {  id: string;
   name: string;
   exePath: string;
   args: string;
@@ -297,6 +426,45 @@ export const db = {
 
   exportBackup: (path: string) => invoke<string>("export_backup", { path }),
   importBackup: (path: string) => invoke<string>("import_backup", { path }),
+
+  startRecording: (input: StartRecordingInput) =>
+    invoke<RecordingStatus>("start_recording", { input }),
+  stopRecording: () => invoke<RecordingStatus>("stop_recording"),
+  getRecordingStatus: () => invoke<RecordingStatus>("get_recording_status"),
+  listRecordings: () => invoke<Recording[]>("list_recordings"),
+  deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
+  openRecording: (path: string) => invoke<void>("open_recording", { path }),
+  revealRecording: (path: string) => invoke<void>("reveal_recording", { path }),
+
+  clipBufferStatus: () => invoke<ClipBufferStatus>("clip_buffer_status"),
+  clipStorageUsage: () => invoke<[number, number]>("clip_storage_usage"),
+  clipSave: (preSeconds?: number, postSeconds?: number) =>
+    invoke<Clip>("clip_save", { preSeconds, postSeconds }),
+  clipSetSaveLength: (minutes: number) =>
+    invoke<ClipBufferStatus>("clip_set_save_length", { minutes }),
+  getClipSettings: () => invoke<ClipSettings>("get_clip_settings"),
+  setClipSettings: (settings: ClipSettings) =>
+    invoke<ClipBufferStatus>("set_clip_settings", { settings }),
+  listClips: () => invoke<Clip[]>("list_clips"),
+  deleteClip: (id: string) => invoke<void>("delete_clip", { id }),
+  toggleClipFavorite: (id: string) => invoke<boolean>("toggle_clip_favorite", { id }),
+  openClip: (path: string) => invoke<void>("open_clip", { path }),
+  trimClip: (request: {
+    clipId: string;
+    startS: number;
+    endS: number;
+    mode: "lossless" | "precise";
+  }) => invoke<Clip>("trim_clip", { request }),
+  saveClipEdit: (id: string, edit: ClipEditDecision | null) =>
+    invoke<Clip>("save_clip_edit", { id, edit }),
+  exportClipEdit: (id: string, mode: "lossless" | "precise") =>
+    invoke<Clip>("export_clip_edit", { id, mode }),
+  exportClip: (id: string, preset: "vertical" | "webm" | "gif") =>
+    invoke<string>("export_clip", { id, preset }),
+  renameClip: (id: string, name: string) => invoke<Clip>("rename_clip", { id, name }),
+  recycleClip: (id: string) => invoke<void>("recycle_clip", { id }),
+  copyClipFile: (path: string) => invoke<void>("copy_clip_file", { path }),
+  cleanupClipStorage: () => invoke<number>("cleanup_clip_storage"),
 
   checkForUpdates: () => invoke<UpdateInfo | null>("check_for_updates"),
   installUpdate: () => invoke<string>("download_and_install_update"),
