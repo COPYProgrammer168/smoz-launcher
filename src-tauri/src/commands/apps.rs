@@ -7,7 +7,8 @@ use crate::db;
 use crate::db::models::{WorkApp, WorkAppInput};
 use crate::state::AppState;
 
-const COLUMNS: &str = "id, name, exe_path, args, icon_path, added_at, last_launched";
+const COLUMNS: &str =
+    "id, name, exe_path, args, icon_path, added_at, last_launched, launch_effect";
 
 fn map_app(row: &Row<'_>) -> rusqlite::Result<WorkApp> {
     Ok(WorkApp {
@@ -457,4 +458,32 @@ fn extract_icon_png_bytes(exe: &Path) -> Result<Vec<u8>, String> {
 #[cfg(not(windows))]
 fn extract_icon_png_bytes(_exe: &Path) -> Result<Vec<u8>, String> {
     Err("App icon extraction is only supported on Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn select_columns_cover_every_mapped_field() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrations::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO apps (id, name, exe_path, args, icon_path, added_at, last_launched, launch_effect)
+             VALUES ('a1', 'App', 'C:/app.exe', '', NULL, '2026-01-01T00:00:00Z', NULL, 'full')",
+            [],
+        )
+        .unwrap();
+
+        let app = conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM apps WHERE id = 'a1'"),
+                [],
+                map_app,
+            )
+            .unwrap();
+        assert_eq!(app.id, "a1");
+        assert_eq!(app.launch_effect.as_deref(), Some("full"));
+    }
 }
