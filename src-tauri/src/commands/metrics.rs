@@ -1,9 +1,7 @@
 use tauri::{AppHandle, State};
 
 use crate::metrics::presentmon::enable_fps_capture_uac;
-use crate::metrics::types::{
-    EnableFpsCaptureResult, Metrics, MetricsDiagnostics, MetricsStatus,
-};
+use crate::metrics::types::{EnableFpsCaptureResult, Metrics, MetricsDiagnostics, MetricsStatus};
 use crate::metrics::MetricsService;
 
 #[tauri::command]

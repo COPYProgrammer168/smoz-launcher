@@ -520,8 +520,8 @@ impl OverlayService {
             .get_webview_window(SETTINGS_WINDOW_LABEL)
             .ok_or_else(|| "The in-game settings window is unavailable.".to_string())?;
         if open {
-            let game = game
-                .ok_or_else(|| "Could not locate the running game window.".to_string())?;
+            let game =
+                game.ok_or_else(|| "Could not locate the running game window.".to_string())?;
             panel
                 .set_ignore_cursor_events(false)
                 .map_err(|error| format!("Could not enable settings panel input: {error}"))?;
@@ -595,7 +595,11 @@ impl OverlayService {
         }
         let initial_settings = service.settings();
         let _ = app.emit_to(WINDOW_LABEL, EVENT_SETTINGS, initial_settings.clone());
-        let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_SETTINGS, initial_settings.clone());
+        let _ = app.emit_to(
+            SETTINGS_WINDOW_LABEL,
+            EVENT_SETTINGS,
+            initial_settings.clone(),
+        );
         app.state::<crate::metrics::MetricsService>()
             .set_overlay_enabled(initial_settings.enabled, app);
         service.start_poller(app.clone());
@@ -652,12 +656,11 @@ impl OverlayService {
         }
 
         let panel = parse_hotkey(PANEL_HOTKEY, "Settings panel hotkey")?;
-        let collides_with_settings =
-            panel.matches(main.mods, main.key)
-                || layout
-                    .as_ref()
-                    .map(|layout| panel.matches(layout.mods, layout.key))
-                    .unwrap_or(false);
+        let collides_with_settings = panel.matches(main.mods, main.key)
+            || layout
+                .as_ref()
+                .map(|layout| panel.matches(layout.mods, layout.key))
+                .unwrap_or(false);
         if collides_with_settings {
             eprintln!(
                 "[overlay] {PANEL_HOTKEY} is reserved for the in-game settings panel; choose a different HUD hotkey"
@@ -791,10 +794,9 @@ impl OverlayService {
         };
 
         if self.settings_panel_open.load(Ordering::Relaxed) {
-            if let (Some(panel), Some(game)) = (
-                app.get_webview_window(SETTINGS_WINDOW_LABEL),
-                game.as_ref(),
-            ) {
+            if let (Some(panel), Some(game)) =
+                (app.get_webview_window(SETTINGS_WINDOW_LABEL), game.as_ref())
+            {
                 if let Err(error) = place_settings_window(&panel, game) {
                     eprintln!("[overlay] could not reposition settings panel: {error}");
                 }
@@ -1149,9 +1151,10 @@ fn compute_placement(
     // The reported content size is the full stage (HUD + FX margin) measured
     // by the webview, so it already includes the overlay scale — only DPI
     // conversion is applied here.
-    let width = ((content_width.clamp(80.0, 4000.0) * scale).round() as i32).clamp(1, work_width.max(1));
-    let height = ((content_height.clamp(32.0, 4000.0) * scale).round() as i32)
-        .clamp(1, work_height.max(1));
+    let width =
+        ((content_width.clamp(80.0, 4000.0) * scale).round() as i32).clamp(1, work_width.max(1));
+    let height =
+        ((content_height.clamp(32.0, 4000.0) * scale).round() as i32).clamp(1, work_height.max(1));
 
     let x = match settings.anchor {
         OverlayAnchor::TopLeft | OverlayAnchor::CenterLeft | OverlayAnchor::BottomLeft => {
@@ -1236,10 +1239,8 @@ fn place_settings_window(window: &WebviewWindow, game: &GameWindow) -> Result<()
         let margin = (20.0 * scale).round() as i32;
         let work_width = game.work.right - game.work.left;
         let work_height = game.work.bottom - game.work.top;
-        let width = ((SETTINGS_PANEL_WIDTH * scale).round() as i32)
-            .min(work_width - margin * 2);
-        let height = ((SETTINGS_PANEL_HEIGHT * scale).round() as i32)
-            .min(work_height - margin * 2);
+        let width = ((SETTINGS_PANEL_WIDTH * scale).round() as i32).min(work_width - margin * 2);
+        let height = ((SETTINGS_PANEL_HEIGHT * scale).round() as i32).min(work_height - margin * 2);
         if width <= 0 || height <= 0 {
             return Err("The game display is too small for the settings panel.".into());
         }

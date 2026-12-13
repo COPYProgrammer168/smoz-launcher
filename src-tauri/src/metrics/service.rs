@@ -12,11 +12,10 @@ use crate::metrics::presentmon::{
 };
 use crate::metrics::system_telemetry::{
     collect_game_pids_with_extra, foreground_window_pid, path_is_in_install_folder,
-    process_image_path, process_tree_pids, snapshot_processes, visible_window_pids,
-    SystemSampler,
+    process_image_path, process_tree_pids, snapshot_processes, visible_window_pids, SystemSampler,
 };
 use crate::metrics::types::{
-    round2, FpsCaptureStatus, Metrics, MetricsDiagnostics, MetricsStatus, MetricValueDiagnostic,
+    round2, FpsCaptureStatus, MetricValueDiagnostic, Metrics, MetricsDiagnostics, MetricsStatus,
     PresentMonDiagnostic, ProcessDiagnostic,
 };
 use crate::state::{AppState, TrackedGame};
@@ -126,8 +125,7 @@ impl MetricsService {
     /// when the real game exits.
     pub fn sync_lifecycle(&self, app: &AppHandle) {
         let overlay_on = self.overlay_enabled.load(Ordering::Relaxed);
-        let should_run =
-            overlay_on && pick_active_session(app, None).is_some();
+        let should_run = overlay_on && pick_active_session(app, None).is_some();
 
         let mut to_join: Option<WorkerHandle> = None;
 
@@ -446,8 +444,7 @@ fn run_sampling_loop(
             // as soon as the real game window appears. Once a non-root game
             // PID is chosen, keep it while it is alive so alt-tabbing does not
             // switch FPS to a browser or terminal.
-            let foreground_pid =
-                foreground_window_pid().filter(|pid| tree_pids.contains(pid));
+            let foreground_pid = foreground_window_pid().filter(|pid| tree_pids.contains(pid));
             let presenting = presentmon.as_ref().map(|pm| &pm.present_counts);
             let tree_presenter = presenting.and_then(|counts| {
                 counts
@@ -628,9 +625,7 @@ fn run_sampling_loop(
         if let Some(counts) = present_counts {
             let mut others: Vec<(u32, u64)> = counts
                 .iter()
-                .filter(|(pid, _)| {
-                    **pid != std::process::id() && !cached_game_pids.contains(*pid)
-                })
+                .filter(|(pid, _)| **pid != std::process::id() && !cached_game_pids.contains(*pid))
                 .map(|(pid, count)| (*pid, *count))
                 .collect();
             others.sort_unstable_by(|a, b| b.1.cmp(&a.1));
@@ -693,7 +688,10 @@ fn run_sampling_loop(
         let diagnostics = MetricsDiagnostics {
             updated_at: chrono::Local::now().format("%H:%M:%S").to_string(),
             root_pid: track.root_pid,
-            root_name: track.root_pid.and_then(|pid| last_snap.get(&pid)).map(|(_, name)| name.clone()),
+            root_name: track
+                .root_pid
+                .and_then(|pid| last_snap.get(&pid))
+                .map(|(_, name)| name.clone()),
             target_process: Some(desired_proc.clone()),
             chosen_pid,
             chosen_name: chosen_pid
@@ -707,7 +705,10 @@ fn run_sampling_loop(
             fps: MetricValueDiagnostic {
                 raw: fmt_opt(fps_snap.fps_current),
                 displayed: fmt_opt(metrics.fps_current),
-                source: format!("PresentMon; status={fps_status:?}; {}", fps_msg.clone().unwrap_or_else(|| "no message".into())),
+                source: format!(
+                    "PresentMon; status={fps_status:?}; {}",
+                    fps_msg.clone().unwrap_or_else(|| "no message".into())
+                ),
             },
             cpu: MetricValueDiagnostic {
                 raw: fmt_opt(last_sys.cpu_total_percent),
@@ -722,7 +723,12 @@ fn run_sampling_loop(
             gpu: MetricValueDiagnostic {
                 raw: fmt_opt(last_gpu.gpu_util_percent),
                 displayed: fmt_opt(metrics.gpu_util_percent.or(metrics.gpu_game_util_percent)),
-                source: format!("{}; game={:?}; adapter={:?}", last_gpu.gpu_source, fmt_opt(last_gpu.gpu_game_util_percent), fmt_opt(last_gpu.gpu_util_percent)),
+                source: format!(
+                    "{}; game={:?}; adapter={:?}",
+                    last_gpu.gpu_source,
+                    fmt_opt(last_gpu.gpu_game_util_percent),
+                    fmt_opt(last_gpu.gpu_util_percent)
+                ),
             },
             gpu_game: MetricValueDiagnostic {
                 raw: fmt_opt(last_gpu.gpu_game_util_percent),

@@ -168,11 +168,14 @@ mod tests {
         assert_eq!(auto, 1);
         assert_eq!(game_name.as_deref(), Some("Test Game"));
 
-        conn.execute("DELETE FROM games WHERE id = 'g1'", []).unwrap();
+        conn.execute("DELETE FROM games WHERE id = 'g1'", [])
+            .unwrap();
         let game_id: Option<String> = conn
-            .query_row("SELECT game_id FROM recordings WHERE id = 'r1'", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT game_id FROM recordings WHERE id = 'r1'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert!(game_id.is_none());
 

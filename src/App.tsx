@@ -13,6 +13,7 @@ import DebugPage from "./pages/DebugPage";
 import type { ChromePhase } from "./lib/chrome";
 
 const StatsPage = lazy(() => import("./pages/StatsPage"));
+const VoicePage = lazy(() => import("./pages/VoicePage"));
 
 export default function App() {
   const [phase, setPhase] = useState<ChromePhase>("loading");
@@ -46,6 +47,14 @@ export default function App() {
             }
           />
           <Route path="/gpu" element={<GpuPage />} />
+          <Route
+            path="/voice"
+            element={
+              <Suspense fallback={<div className="font-hud text-[12px] uppercase tracking-[0.3em] text-hud-muted">Loading voice...</div>}>
+                <VoicePage />
+              </Suspense>
+            }
+          />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/debug" element={<DebugPage />} />
           <Route path="*" element={<Navigate to="/library" replace />} />

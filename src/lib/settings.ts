@@ -73,3 +73,56 @@ export async function setGpuDefaults(value: GpuDefaults): Promise<void> {
   await store.set("autoApplyDefaultGpu", value.autoApply);
   await store.save();
 }
+
+export type VoicePreset = "natural" | "deep" | "bright" | "radio" | "robot";
+
+export interface VoiceSettings {
+  deviceId: string;
+  noiseSuppression: boolean;
+  echoCancellation: boolean;
+  autoGain: boolean;
+  monitor: boolean;
+  preset: VoicePreset;
+  noiseLevel: number;
+  voiceLevel: number;
+}
+
+export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
+  deviceId: "",
+  noiseSuppression: true,
+  echoCancellation: true,
+  autoGain: true,
+  monitor: false,
+  preset: "natural",
+  noiseLevel: 35,
+  voiceLevel: 80,
+};
+
+export async function getVoiceSettings(): Promise<VoiceSettings> {
+  const store = await settingsStore();
+  const value = await store.get<Partial<VoiceSettings>>("voiceSettings");
+  if (!value) return DEFAULT_VOICE_SETTINGS;
+  const processingVersion = await store.get<number>("voiceProcessingVersion");
+  const preset = value.preset;
+  return {
+    deviceId: typeof value.deviceId === "string" ? value.deviceId : "",
+    noiseSuppression: typeof value.noiseSuppression === "boolean" ? value.noiseSuppression : true,
+    echoCancellation: typeof value.echoCancellation === "boolean" ? value.echoCancellation : true,
+    autoGain: typeof value.autoGain === "boolean" ? value.autoGain : true,
+    monitor: typeof value.monitor === "boolean" ? value.monitor : false,
+    preset: preset === "deep" || preset === "bright" || preset === "radio" || preset === "robot" ? preset : "natural",
+    noiseLevel:
+      processingVersion === 1 && typeof value.noiseLevel === "number"
+        ? Math.max(0, Math.min(100, value.noiseLevel))
+        : DEFAULT_VOICE_SETTINGS.noiseLevel,
+    voiceLevel:
+      typeof value.voiceLevel === "number" ? Math.max(50, Math.min(160, value.voiceLevel)) : 80,
+  };
+}
+
+export async function setVoiceSettings(value: VoiceSettings): Promise<void> {
+  const store = await settingsStore();
+  await store.set("voiceSettings", value);
+  await store.set("voiceProcessingVersion", 1);
+  await store.save();
+}

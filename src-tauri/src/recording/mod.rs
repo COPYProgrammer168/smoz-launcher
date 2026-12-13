@@ -161,9 +161,8 @@ impl RecorderService {
             }
         }
 
-        let ffmpeg = resolve_ffmpeg_path().ok_or_else(|| {
-            "The bundled ffmpeg executable could not be found.".to_string()
-        })?;
+        let ffmpeg = resolve_ffmpeg_path()
+            .ok_or_else(|| "The bundled ffmpeg executable could not be found.".to_string())?;
         let fps = input.fps.unwrap_or(60).clamp(15, 240);
 
         // `target_pid` is resolved for both explicit PID and game-id launches so
@@ -246,8 +245,8 @@ impl RecorderService {
             if let Some(job) = job {
                 close_job(job);
             }
-            let detail = last_error(&error_tail)
-                .unwrap_or_else(|| format!("ffmpeg exited with {status}."));
+            let detail =
+                last_error(&error_tail).unwrap_or_else(|| format!("ffmpeg exited with {status}."));
             let _ = std::fs::remove_file(&video_path);
             let _ = app.emit(EVENT_ERROR, &detail);
             return Err(format!("The encoder could not start: {detail}"));
@@ -378,12 +377,7 @@ impl RecorderService {
     }
 
     pub fn active_game_id(&self) -> Option<String> {
-        self.active
-            .lock()
-            .ok()?
-            .as_ref()?
-            .game_id
-            .clone()
+        self.active.lock().ok()?.as_ref()?.game_id.clone()
     }
 
     pub fn stop_for_game(&self, app: &AppHandle, game_id: &str) -> Option<RecordingStatus> {
@@ -557,13 +551,7 @@ fn mux_audio(video: &Path, audio: &Path, output: &Path) -> bool {
 
     let mut command = Command::new(&ffmpeg);
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-        ])
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(video)
         .arg("-i")
         .arg(audio)
@@ -620,7 +608,8 @@ fn mux_audio(video: &Path, audio: &Path, output: &Path) -> bool {
     }
 }
 
-fn last_error(tail: &Arc<Mutex<VecDeque<String>>>) -> Option<String> {    let tail = tail.lock().ok()?;
+fn last_error(tail: &Arc<Mutex<VecDeque<String>>>) -> Option<String> {
+    let tail = tail.lock().ok()?;
     tail.iter()
         .rev()
         .find(|line| !line.trim().is_empty())
@@ -712,12 +701,7 @@ fn encoder_args(encoder: &str) -> &'static [&'static str] {
     }
 }
 
-fn build_ffmpeg_args(
-    plan: &CapturePlan,
-    encoder: &str,
-    fps: u32,
-    output: &Path,
-) -> Vec<OsString> {
+fn build_ffmpeg_args(plan: &CapturePlan, encoder: &str, fps: u32, output: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     args.extend(["-hide_banner", "-loglevel", "error", "-y"].map(OsString::from));
     args.extend(["-f", "lavfi", "-i"].map(OsString::from));
@@ -732,7 +716,14 @@ fn build_ffmpeg_args(
     args.extend(encoder_args(encoder).iter().map(OsString::from));
     args.extend(["-pix_fmt", "yuv420p", "-g"].map(OsString::from));
     args.push(OsString::from((fps * 2).to_string()));
-    args.extend(["-an", "-movflags", "+frag_keyframe+empty_moov+default_base_moof"].map(OsString::from));
+    args.extend(
+        [
+            "-an",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+        ]
+        .map(OsString::from),
+    );
     args.push(output.as_os_str().to_os_string());
     args
 }
@@ -794,7 +785,10 @@ pub(crate) fn encoder_works(ffmpeg: &Path, encoder: &str) -> bool {
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    command.status().map(|status| status.success()).unwrap_or(false)
+    command
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 pub(crate) struct WindowTarget {
@@ -808,8 +802,7 @@ pub(crate) fn find_game_window(pid: u32) -> Option<WindowTarget> {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITORINFOEXW,
-        MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -858,12 +851,7 @@ pub(crate) fn find_game_window(pid: u32) -> Option<WindowTarget> {
     }
 
     let mut search = Search { pid, best: None };
-    let _ = unsafe {
-        EnumWindows(
-            Some(callback),
-            LPARAM(&mut search as *mut Search as isize),
-        )
-    };
+    let _ = unsafe { EnumWindows(Some(callback), LPARAM(&mut search as *mut Search as isize)) };
     let (hwnd, _) = search.best?;
 
     let rect = window_client_rect(hwnd)?;
@@ -873,7 +861,10 @@ pub(crate) fn find_game_window(pid: u32) -> Option<WindowTarget> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let ok = unsafe {
-        GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO)
+        GetMonitorInfoW(
+            monitor,
+            &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+        )
     }
     .as_bool();
     if !ok {
@@ -968,9 +959,7 @@ fn window_rect(hwnd: windows::Win32::Foundation::HWND) -> Option<windows::Win32:
 
 #[cfg(windows)]
 fn window_title(hwnd: windows::Win32::Foundation::HWND) -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowTextLengthW, GetWindowTextW,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 
     let length = unsafe { GetWindowTextLengthW(hwnd) };
     if length <= 0 {
@@ -1149,12 +1138,18 @@ mod tests {
         let output = Path::new("C:\\Videos\\game.mp4");
         let args = strings(&build_ffmpeg_args(&plan, "h264_qsv", 30, output));
 
-        assert!(args.contains(&"hwdownload,format=bgra,crop=1280:720:100:50,format=nv12".to_string()));
+        assert!(
+            args.contains(&"hwdownload,format=bgra,crop=1280:720:100:50,format=nv12".to_string())
+        );
         assert!(args.contains(&"-global_quality".to_string()));
     }
 
     #[test]
-    fn sanitizes_recording_names() {        assert_eq!(sanitize_name("Grand Theft Auto V: Enhanced!"), "Grand Theft Auto V Enhanced");
+    fn sanitizes_recording_names() {
+        assert_eq!(
+            sanitize_name("Grand Theft Auto V: Enhanced!"),
+            "Grand Theft Auto V Enhanced"
+        );
         assert_eq!(sanitize_name("  ..  "), "Capture");
         assert_eq!(sanitize_name("Cyberpunk 2077"), "Cyberpunk 2077");
         assert_eq!(sanitize_name("ゲーム テスト"), "ゲーム テスト");
@@ -1173,7 +1168,8 @@ mod tests {
     }
 
     #[test]
-    fn uses_software_fallback_encoder_arguments() {        let args = encoder_args("libx264");
+    fn uses_software_fallback_encoder_arguments() {
+        let args = encoder_args("libx264");
         assert!(args.contains(&"-crf"));
         assert!(args.contains(&"veryfast"));
     }

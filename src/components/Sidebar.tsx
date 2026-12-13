@@ -1,8 +1,10 @@
 ﻿import { useEffect, useState } from "react";
 import { NavLink } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { BarChart3, Briefcase, Clapperboard, Cpu, Film, Library, Settings } from "lucide-react";
+import { BarChart3, Briefcase, Clapperboard, Cpu, Film, Library, Mic2, Power, Settings } from "lucide-react";
 import { cn } from "../lib/cn";
+import { isDesktop } from "../lib/window";
 import { version as fallbackVersion } from "../../package.json";
 
 const links = [
@@ -12,6 +14,7 @@ const links = [
   { to: "/captures", label: "Captures", icon: Clapperboard },
   { to: "/clips", label: "Clips", icon: Film },
   { to: "/gpu", label: "GPU", icon: Cpu },
+  { to: "/voice", label: "Voice", icon: Mic2 },
   { to: "/settings", label: "Settings", icon: Settings },
 ];
 
@@ -64,13 +67,28 @@ export default function Sidebar({ entering = false }: { entering?: boolean }) {
         ))}
       </div>
 
-      <div className="shrink-0 px-5 pb-4 pt-1">
+      <div className="flex shrink-0 items-center justify-between px-5 pb-4 pt-1">
         <p
           className="sidebar-item font-hud text-[12px] uppercase tracking-[0.24em] text-hud-muted/60"
           style={entering ? { animationDelay: "420ms" } : undefined}
         >
           v{version}
         </p>
+        <button
+          type="button"
+          aria-label="End Launcher"
+          title="End Launcher"
+          disabled={!isDesktop}
+          onClick={() => {
+            void invoke("end_launcher").catch((error: unknown) => {
+              console.error("Failed to end launcher:", error);
+            });
+          }}
+          className="flex h-7 items-center gap-1.5 rounded border border-red-500/30 px-2 font-hud text-[10px] uppercase tracking-[0.12em] text-red-400/80 transition-colors hover:border-red-400/60 hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-30"
+        >
+          <Power size={14} strokeWidth={1.8} />
+          END
+        </button>
       </div>
     </nav>
   );

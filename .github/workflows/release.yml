@@ -33,6 +33,18 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Validate updater signing key
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is missing. Add the complete Tauri signing private key contents as a GitHub Actions secret."
+          }
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -match '^[A-Za-z]:[\\/]') {
+            throw "TAURI_SIGNING_PRIVATE_KEY contains a Windows file path, not the key. Set the secret to the complete contents of the Tauri signing key file."
+          }
+
       - name: Build and draft release
         id: tauri
         uses: tauri-apps/tauri-action@v0

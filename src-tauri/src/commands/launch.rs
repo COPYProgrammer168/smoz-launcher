@@ -859,7 +859,8 @@ fn maybe_start_clip_buffer(app: &AppHandle) {
     }
 }
 
-fn maybe_start_auto_record(app: &AppHandle) {    let Some(recorder) = app.try_state::<crate::recording::RecorderService>() else {
+fn maybe_start_auto_record(app: &AppHandle) {
+    let Some(recorder) = app.try_state::<crate::recording::RecorderService>() else {
         return;
     };
     if recorder.is_active() {

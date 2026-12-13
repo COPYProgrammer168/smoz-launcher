@@ -1,9 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::commands::gpu::vendor_name;
-use crate::metrics::types::{
-    round1, ActiveGpuInfo, AdapterDiagnostic, PdhCounterDiagnostic,
-};
+use crate::metrics::types::{round1, ActiveGpuInfo, AdapterDiagnostic, PdhCounterDiagnostic};
 
 #[derive(Debug, Clone)]
 pub struct DxgiAdapterInfo {
@@ -190,13 +188,7 @@ fn expand_wildcard(path: &str) -> Result<Vec<String>, ()> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut size: u32 = 0;
     let status = unsafe {
-        PdhExpandWildCardPathW(
-            PCWSTR::null(),
-            PCWSTR(wide.as_ptr()),
-            None,
-            &mut size,
-            0,
-        )
+        PdhExpandWildCardPathW(PCWSTR::null(), PCWSTR(wide.as_ptr()), None, &mut size, 0)
     };
     if status != PDH_MORE_DATA || size == 0 {
         return Err(());
@@ -393,7 +385,9 @@ impl PdhMonitor {
         HashMap<(i32, u32), f64>, // luid -> game pids util %
         HashMap<(i32, u32), u64>, // luid -> dedicated vram used MB
     ) {
-        use windows::Win32::System::Performance::{PdhCollectQueryData, PDH_FMT_DOUBLE, PDH_FMT_LARGE};
+        use windows::Win32::System::Performance::{
+            PdhCollectQueryData, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
+        };
 
         self.maybe_refresh();
 
@@ -562,9 +556,9 @@ impl GpuSampler {
                             diagnostic.nvml_vram_used_mb = Some(memory.used / (1024 * 1024));
                             diagnostic.nvml_vram_total_mb = Some(memory.total / (1024 * 1024));
                         }
-                        if let Ok(temp) = device
-                            .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
-                        {
+                        if let Ok(temp) = device.temperature(
+                            nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu,
+                        ) {
                             diagnostic.nvml_temperature_c = round1(temp as f32);
                         }
                     }
@@ -676,9 +670,8 @@ impl GpuSampler {
 
             // Per-process GPU usage from PDH. Unavailable stays `None`
             // (displayed as N/A), never a fabricated 0.
-            out.gpu_game_util_percent = game_util
-                .get(&adapter.luid)
-                .and_then(|v| round1(*v as f32));
+            out.gpu_game_util_percent =
+                game_util.get(&adapter.luid).and_then(|v| round1(*v as f32));
             // Whole-adapter usage from PDH (MAX across engine types).
             out.gpu_util_percent = adapter_util
                 .get(&adapter.luid)

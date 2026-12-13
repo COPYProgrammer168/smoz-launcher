@@ -256,11 +256,7 @@ fn windows_capture(
 }
 
 #[cfg(windows)]
-fn drain_packets(
-    capture: &IAudioCaptureClient,
-    writer: &mut WavWriter,
-    format: &WaveFormat,
-) {
+fn drain_packets(capture: &IAudioCaptureClient, writer: &mut WavWriter, format: &WaveFormat) {
     loop {
         let next = match unsafe { capture.GetNextPacketSize() } {
             Ok(next) if next > 0 => next,
@@ -271,9 +267,7 @@ fn drain_packets(
         let mut data: *mut u8 = std::ptr::null_mut();
         let mut frames = 0u32;
         let mut flags = 0u32;
-        let read = unsafe {
-            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-        };
+        let read = unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) };
         if read.is_err() {
             break;
         }
@@ -569,9 +563,7 @@ impl WavWriter {
 
     fn update_header(&mut self) -> Result<(), String> {
         let data_size = self.data_bytes.min(u32::MAX as u64) as u32;
-        let riff_size = WAV_HEADER_BYTES
-            .saturating_sub(8)
-            .saturating_add(data_size);
+        let riff_size = WAV_HEADER_BYTES.saturating_sub(8).saturating_add(data_size);
 
         self.file
             .seek(SeekFrom::Start(WAV_RIFF_SIZE_OFFSET))
@@ -636,16 +628,15 @@ use windows::core::Interface;
 use windows::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IMMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, MMDeviceEnumerator,
+    eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -690,10 +681,19 @@ mod tests {
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(&bytes[12..16], b"fmt ");
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 40);
-        assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), WAVE_FORMAT_EXTENSIBLE);
+        assert_eq!(
+            u16::from_le_bytes(bytes[20..22].try_into().unwrap()),
+            WAVE_FORMAT_EXTENSIBLE
+        );
         assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 48_000);
-        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 384_000);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            48_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            384_000
+        );
         assert_eq!(u16::from_le_bytes(bytes[32..34].try_into().unwrap()), 8);
         assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 32);
         assert_eq!(&bytes[60..64], b"data");

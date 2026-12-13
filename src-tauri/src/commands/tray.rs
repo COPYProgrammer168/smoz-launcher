@@ -4,6 +4,7 @@ use tauri::{
     AppHandle, Emitter, Manager,
 };
 
+use crate::audio::engine::AudioEngine;
 use crate::clips::{ClipBufferService, ClipSettings};
 
 pub fn show_main_window(app: &AppHandle) {
@@ -18,6 +19,11 @@ pub fn show_main_window(app: &AppHandle) {
             eprintln!("[window] failed to focus: {error}");
         }
     }
+}
+
+#[tauri::command]
+pub fn end_launcher(app: AppHandle) {
+    app.exit(0);
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -62,9 +68,33 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
 
     let show = MenuItem::with_id(app, "show", "Show SMOZ", true, None::<&str>)?;
+    let voice_on = MenuItem::with_id(
+        app,
+        "voice-denoise-on",
+        "Voice denoise: On",
+        true,
+        None::<&str>,
+    )?;
+    let voice_off = MenuItem::with_id(
+        app,
+        "voice-denoise-off",
+        "Voice denoise: Off",
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let exit = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &save_length, &separator, &exit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show,
+            &voice_on,
+            &voice_off,
+            &save_length,
+            &separator,
+            &exit,
+        ],
+    )?;
     let items = [save_1, save_2, save_3, save_5];
 
     let mut builder = TrayIconBuilder::with_id("smoz-tray")
@@ -77,7 +107,25 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 return;
             }
             if id == "exit" {
-                app.exit(0);
+                end_launcher(app.clone());
+                return;
+            }
+            if id == "voice-denoise-on" || id == "voice-denoise-off" {
+                let result = app
+                    .try_state::<AudioEngine>()
+                    .ok_or_else(|| "Voice engine is unavailable.".to_owned())
+                    .and_then(|engine| {
+                        if id == "voice-denoise-on" {
+                            engine.start_saved()
+                        } else {
+                            engine.stop()
+                        }
+                    });
+                if let Err(error) = result {
+                    if let Err(emit_error) = app.emit("voice-engine-error", error) {
+                        eprintln!("[voice] could not emit tray error: {emit_error}");
+                    }
+                }
                 return;
             }
             let minutes = match id {

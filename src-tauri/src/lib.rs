@@ -1,7 +1,8 @@
+pub mod audio;
+pub mod clips;
 mod commands;
 mod db;
 mod discord_rpc;
-pub mod clips;
 pub mod metrics;
 pub mod overlay;
 pub mod recording;
@@ -61,6 +62,19 @@ pub fn run() {
                 db: Mutex::new(connection),
                 running: Mutex::new(running),
             });
+            let audio_engine = audio::engine::AudioEngine::new(
+                app.handle().clone(),
+                data_dir.join("voice-audio-settings.json"),
+            )
+            .map_err(std::io::Error::other)?;
+            app.manage(audio_engine.clone());
+            std::thread::Builder::new()
+                .name("smoz-voice-autostart".to_owned())
+                .spawn(move || {
+                    if let Err(error) = audio_engine.start_automatically() {
+                        eprintln!("[voice] could not auto-start denoising: {error}");
+                    }
+                })?;
             app.manage(metrics::MetricsService::new());
             app.manage(recording::RecorderService::default());
             app.manage(clips::ClipBufferService::new());
@@ -103,6 +117,15 @@ pub fn run() {
             commands::apps::extract_app_icon,
             commands::startup::get_startup_enabled,
             commands::startup::set_startup_enabled,
+            commands::tray::end_launcher,
+            commands::audio::list_audio_devices,
+            commands::audio::open_vb_audio_download,
+            commands::audio::get_audio_engine_state,
+            commands::audio::start_denoise,
+            commands::audio::stop_denoise,
+            commands::audio::set_params,
+            commands::audio::set_noise_gate,
+            commands::audio::set_audio_preferences,
             commands::games::list_games,
             commands::games::get_game,
             commands::games::create_game,
@@ -157,32 +180,32 @@ pub fn run() {
             commands::metrics::get_latest_metrics,
             commands::metrics::get_metrics_diagnostics,
             commands::metrics::enable_fps_capture,
-        commands::recording::start_recording,
-        commands::recording::stop_recording,
-        commands::recording::get_recording_status,
-        commands::recordings::list_recordings,
-        commands::recordings::delete_recording,
-        commands::recordings::open_recording,
-        commands::recordings::reveal_recording,
-        clips::commands::clip_buffer_status,
-        clips::commands::clip_storage_usage,
-        clips::commands::clip_save,
-        clips::commands::clip_set_save_length,
-        clips::commands::clip_debug_state,
-        clips::commands::get_clip_settings,
-        clips::commands::set_clip_settings,
-        clips::commands::list_clips,
-        clips::commands::delete_clip,
-        clips::commands::toggle_clip_favorite,
-        clips::commands::open_clip,
-        clips::commands::trim_clip,
-        clips::commands::export_clip_edit,
-        clips::commands::save_clip_edit,
-        clips::commands::export_clip,
-        clips::commands::rename_clip,
-        clips::commands::recycle_clip,
-        clips::commands::copy_clip_file,
-        clips::commands::cleanup_clip_storage,
+            commands::recording::start_recording,
+            commands::recording::stop_recording,
+            commands::recording::get_recording_status,
+            commands::recordings::list_recordings,
+            commands::recordings::delete_recording,
+            commands::recordings::open_recording,
+            commands::recordings::reveal_recording,
+            clips::commands::clip_buffer_status,
+            clips::commands::clip_storage_usage,
+            clips::commands::clip_save,
+            clips::commands::clip_set_save_length,
+            clips::commands::clip_debug_state,
+            clips::commands::get_clip_settings,
+            clips::commands::set_clip_settings,
+            clips::commands::list_clips,
+            clips::commands::delete_clip,
+            clips::commands::toggle_clip_favorite,
+            clips::commands::open_clip,
+            clips::commands::trim_clip,
+            clips::commands::export_clip_edit,
+            clips::commands::save_clip_edit,
+            clips::commands::export_clip,
+            clips::commands::rename_clip,
+            clips::commands::recycle_clip,
+            clips::commands::copy_clip_file,
+            clips::commands::cleanup_clip_storage,
             overlay::get_overlay_status,
             overlay::set_overlay_settings,
             overlay::overlay_set_content_size,
@@ -192,6 +215,11 @@ pub fn run() {
         .expect("error while building SMOZ Launcher")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(audio) = app_handle.try_state::<audio::engine::AudioEngine>() {
+                    if let Err(error) = audio.stop() {
+                        eprintln!("[voice] could not stop audio engine: {error}");
+                    }
+                }
                 if let Some(recorder) = app_handle.try_state::<recording::RecorderService>() {
                     let _ = recorder.stop(app_handle);
                 }

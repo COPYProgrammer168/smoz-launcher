@@ -96,8 +96,8 @@ pub fn create_app(
         return Err("Choose an executable file.".into());
     }
 
-    let icon_path = accept_input_icon(&app, &input)
-        .or_else(|| extract_icon_to_file(&app, &exe_path).ok());
+    let icon_path =
+        accept_input_icon(&app, &input).or_else(|| extract_icon_to_file(&app, &exe_path).ok());
 
     let launch_effect = input.launch_effect.unwrap_or_else(|| "full".into());
 
@@ -223,11 +223,7 @@ pub fn delete_app(id: String, app: AppHandle, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
-pub fn launch_app(
-    id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub fn launch_app(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let conn = db::lock_mutex(&state.db)?;
     let entry: Option<(String, String, String)> = conn
         .query_row(
@@ -239,8 +235,7 @@ pub fn launch_app(
         .map_err(|e| e.to_string())?;
     drop(conn);
 
-    let (name, exe_path, args) =
-        entry.ok_or_else(|| "That app no longer exists.".to_string())?;
+    let (name, exe_path, args) = entry.ok_or_else(|| "That app no longer exists.".to_string())?;
     if !Path::new(&exe_path).is_file() {
         return Err(format!(
             "{name} could not be found at {exe_path}. Edit the app and choose the executable again."
@@ -569,9 +564,8 @@ fn extract_icon_png_bytes(exe: &Path) -> Result<Vec<u8>, String> {
                                 pixel[3] = 255;
                             }
                         } else {
-                            for (pixel, mask_pixel) in pixels
-                                .chunks_exact_mut(4)
-                                .zip(mask_pixels.chunks_exact(4))
+                            for (pixel, mask_pixel) in
+                                pixels.chunks_exact_mut(4).zip(mask_pixels.chunks_exact(4))
                             {
                                 pixel[3] = if mask_pixel[0] == 0 { 255 } else { 0 };
                             }

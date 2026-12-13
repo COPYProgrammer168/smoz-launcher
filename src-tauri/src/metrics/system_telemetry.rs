@@ -135,7 +135,10 @@ pub fn process_image_path(_pid: u32) -> Option<PathBuf> {
 }
 
 fn normalized_path(path: &Path) -> String {
-    let mut text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let mut text = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
     if let Some(rest) = text.strip_prefix("\\\\?\\") {
         text = rest.to_string();
     }
@@ -200,9 +203,7 @@ pub fn path_is_in_install_folder(path: &Path, install_folder: &str) -> bool {
 /// PID of the foreground window's process, if any.
 #[cfg(windows)]
 pub fn foreground_window_pid() -> Option<u32> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -447,8 +448,7 @@ impl SystemSampler {
                         .saturating_sub(idle_delta)
                         .saturating_add(user_delta);
                     round1(
-                        ((busy_delta as f64 / total_delta as f64) * 100.0)
-                            .clamp(0.0, 100.0) as f32,
+                        ((busy_delta as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32,
                     )
                 }
             }
