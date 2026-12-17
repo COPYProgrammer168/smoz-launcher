@@ -13,6 +13,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/009_clips.sql"),
     include_str!("../../migrations/010_clip_metadata.sql"),
     include_str!("../../migrations/011_clip_edits.sql"),
+    include_str!("../../migrations/012_recording_thumb.sql"),
 ];
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {

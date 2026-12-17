@@ -1,5 +1,8 @@
 :root {
   color-scheme: dark;
+  /* Transparent HUD window: the shared base theme would otherwise paint the
+     window background, which would hide the game underneath. */
+  --window-bg: transparent;
   font-family: "Rajdhani", sans-serif;
   /* Background alpha only. 1 = fully opaque, 0 = fully transparent. */
   --overlay-bg-alpha: 0.82;
@@ -88,12 +91,18 @@ body {
       rgba(212, 175, 97, calc(var(--overlay-bg-alpha) * 0.2)),
       transparent 58%
     );
-  backdrop-filter: blur(calc(10px * var(--s)));
+  /* No backdrop-filter: blurring the game behind the HUD forces the compositor
+     to read back the frame every time the HUD repaints, which costs real frames
+     in game. The translucent gradient alone reads as "glass" over a game. */
 }
 
-/* At 0 the background is fully transparent: no blur either. */
-#overlay-root.is-transparent::before {
-  backdrop-filter: none;
+/* Low-impact mode removes the remaining expensive paint work. */
+#overlay-root.is-low-impact::before {
+  background: rgba(8, 12, 20, var(--overlay-bg-alpha));
+}
+
+#overlay-root.is-low-impact {
+  box-shadow: none;
 }
 
 #overlay-root::after {
@@ -155,7 +164,7 @@ body {
   border-radius: 50%;
   background: #e2c17a;
   box-shadow: 0 0 calc(9px * var(--s)) rgba(226, 193, 122, 0.8);
-  animation: pulse 2s ease-in-out infinite;
+  /* Static: the pulsing dot used to repaint the HUD forever. */
 }
 
 .mode {
@@ -184,7 +193,8 @@ body {
   border-radius: 50%;
   background: #ff4d4d;
   box-shadow: 0 0 calc(8px * var(--s)) rgba(255, 77, 77, 0.8);
-  animation: rec-pulse 1.2s ease-in-out infinite;
+  /* Static: the REC label and live timer already communicate recording. An
+     infinite blink would keep the compositor repainting the HUD window. */
 }
 
 /* Instant-replay buffer indicator: same red dot, different label. */
@@ -208,7 +218,7 @@ body {
   border-radius: 50%;
   background: #ff4d4d;
   box-shadow: 0 0 calc(6px * var(--s)) rgba(255, 77, 77, 0.7);
-  animation: rec-pulse 1.6s ease-in-out infinite;
+  /* Static, like .rec-dot: no perpetual compositor animation. */
 }
 
 /* Clip save feedback. */
@@ -253,16 +263,6 @@ body {
   }
 }
 
-@keyframes rec-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.3;
-  }
-}
-
 .metric-grid {
   position: relative;
   z-index: 1;
@@ -293,10 +293,11 @@ body {
 
 .metric-label {
   color: rgba(196, 211, 232, 0.58);
-  font-size: calc(9px * var(--s));
+  font-size: calc(12px * var(--s));
   font-weight: 600;
   letter-spacing: 0.24em;
   line-height: 1;
+  text-align: center;
 }
 
 .metric-value {
@@ -308,12 +309,14 @@ body {
   line-height: 1.08;
   color: #f6f8ff;
   text-shadow: 0 0 calc(16px * var(--s)) rgba(226, 193, 122, 0.14);
+  text-align: center;
 }
 
 .metric-fps .metric-value {
   font-size: calc(31px * var(--s));
   color: #ffe5a6;
   text-shadow: 0 0 calc(18px * var(--s)) rgba(226, 193, 122, 0.32);
+  text-align: center;
 }
 
 #overlay-root.is-idle .metric-value {
@@ -354,16 +357,4 @@ body {
 .toast.is-visible {
   opacity: 1;
   transform: translateY(0);
-}
-
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.82);
-  }
 }

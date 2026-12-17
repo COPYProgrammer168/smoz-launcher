@@ -6,20 +6,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::clips::{
     clips_dir, sanitize_component, BufferState, Clip, ClipAudioMode, ClipBufferStatus,
     ClipFrameMode, ClipKind, ClipSettings, FitBackground,
 };
 use crate::db;
-use crate::recording::{encoder_works, find_game_window, resolve_ffmpeg_path};
+use crate::recording::pipeline::{self, GpuVendor, HwEncoder};
+use crate::recording::wgc::CaptureSource;
+use crate::recording::{encoder_works, resolve_game_capture, resolve_ffmpeg_path};
 use crate::state::AppState;
 
 pub const EVENT_SAVED: &str = "clip-saved";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const SEGMENT_SECONDS: u32 = 1;
+pub(crate) const SEGMENT_SECONDS: u32 = 1;
 const SEGMENT_TIME_ARG: &str = "1";
 const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 const SEGMENT_NAME_PREFIX: &str = "seg-";
@@ -52,6 +54,8 @@ pub struct BufferInner {
     pub state: Option<BufferState>,
     /// Pid used to locate the game window at start time.
     pub target_pid: Option<u32>,
+    pub target_hwnd: Option<usize>,
+    pub active_filter: Option<String>,
     pub started_at: Option<Instant>,
     /// Consecutive start failures, used for exponential retry backoff.
     pub retry_count: u32,
@@ -71,6 +75,18 @@ impl BufferInner {
     fn running_state(&self) -> BufferState {
         self.state.unwrap_or(BufferState::Idle)
     }
+}
+
+/// Side effects of a buffer operation that must happen after `BufferInner` is
+/// unlocked: overlay capture exclusion and UI events.
+#[derive(Debug, Default)]
+pub struct BufferEffects {
+    /// New value for the overlay's capture exclusion, if it changed.
+    pub overlay_excluded: Option<bool>,
+    /// Emit `clip-buffer-stopped`.
+    pub stopped: bool,
+    /// Emit `clip-buffer-started` with a fresh status snapshot.
+    pub started: bool,
 }
 
 pub fn status(inner: &BufferInner) -> ClipBufferStatus {
@@ -116,21 +132,35 @@ pub fn start_for_session(
     game_id: &str,
     game_name: &str,
     session_id: &str,
-    pid: Option<u32>,
+    effects: &mut BufferEffects,
 ) {
     if !settings.enabled {
         return;
     }
+    let color_filter = app
+        .try_state::<crate::game_filter::GameFilterService>()
+        .and_then(|service| service.capture_filter_chain(app));
     if inner.child.is_some() {
-        if inner.game_id.as_deref() == Some(game_id) {
-            return;
+        if inner.game_id.as_deref() == Some(game_id) && inner.active_filter == color_filter {
+            let same_target = resolve_game_capture(app, Some(game_id), None)
+                .map(|target| {
+                    inner.target_pid == Some(target.pid)
+                        && inner.target_hwnd == Some(target.window.hwnd)
+                })
+                .unwrap_or(true);
+            if same_target {
+                return;
+            }
         }
-        stop(app, inner);
+        stop(app, inner, effects);
     }
 
-    // The session monitor calls this every 2 s. Without a backoff a game that
-    // fails to start capture (no window yet, encoder crash) would respawn
-    // ffmpeg forever. Retry quickly at first, then settle to every 30 s.
+    // The session monitor calls this every 2 s. Waiting for the watched game
+    // process or its window is not a failure and must not burn retries; only
+    // real start failures enter the exponential backoff below.
+    let Some(target) = resolve_game_capture(app, Some(game_id), None) else {
+        return;
+    };
     if let Some(last) = inner.last_attempt {
         let delay = Duration::from_secs((1u64 << inner.retry_count.min(4)).min(30));
         if last.elapsed() < delay {
@@ -143,17 +173,8 @@ pub fn start_for_session(
         fail(inner, "The bundled ffmpeg executable could not be found.");
         return;
     };
-    let Some(pid) = pid else {
-        fail(inner, "The game process is not running yet.");
-        return;
-    };
-    let Some(window) = find_game_window(pid) else {
-        fail(
-            inner,
-            "No visible game window was found for the clip buffer.",
-        );
-        return;
-    };
+    let pid = target.pid;
+    let window = target.window;
 
     let dir = crate::clips::buffer_dir(app);
     if let Err(error) = std::fs::create_dir_all(&dir) {
@@ -174,10 +195,20 @@ pub fn start_for_session(
         }
     };
 
-    let output_index = window.output_index;
-    let crop = Some(window.crop);
+    let source = CaptureSource::Window {
+        title: window.title.clone(),
+        hwnd: window.hwnd,
+    };
+    let vendor = pipeline::detect_vendor(window.output_index);
 
-    let args = build_segment_args(settings, encoder, output_index, crop, &dir);
+    let args = build_segment_args(
+        settings,
+        encoder,
+        &source,
+        vendor,
+        &dir,
+        color_filter.as_deref(),
+    );
     // Audio is captured to a single rolling WAV and trimmed at save time.
     //
     // Ordering matters for A/V sync: start audio BEFORE ffmpeg so the WAV's
@@ -278,10 +309,9 @@ pub fn start_for_session(
     inner.microphone = microphone;
     inner.audio_started_at = Some(audio_started_at);
 
-    // Keep the overlay out of clips unless the user asked for it.
-    if let Some(overlay) = app.try_state::<crate::overlay::OverlayService>() {
-        overlay.set_capture_excluded(app, !settings.include_overlay);
-    }
+    // Keep the overlay out of clips unless the user asked for it. Applied by
+    // the caller after the lock is released.
+    effects.overlay_excluded = Some(!settings.include_overlay);
 
     inner.child = Some(child);
     inner.game_id = Some(game_id.to_string());
@@ -289,22 +319,25 @@ pub fn start_for_session(
     inner.session_id = Some(session_id.to_string());
     inner.segments.clear();
     inner.dir = Some(dir);
-    inner.encoder = Some(encoder.to_string());
+    inner.encoder = Some(encoder.name().to_string());
     inner.target_pid = Some(pid);
+    inner.target_hwnd = Some(window.hwnd);
+    inner.active_filter = color_filter;
     inner.source_dimensions = Some((window.crop.width, window.crop.height));
     inner.active_settings = Some(settings.clone());
     inner.started_at = Some(Instant::now());
     inner.retry_count = 0;
-
-    let _ = app.emit("clip-buffer-started", status(inner));
+    effects.started = true;
 
     eprintln!(
-        "[clips] buffer started game={game_id} encoder={encoder} mode={:?}",
+        "[clips] buffer started game={game_id} encoder={} mode={:?}",
+        encoder.name(),
         settings.capture_mode
     );
 }
 
-pub fn stop(app: &AppHandle, inner: &mut BufferInner) {
+pub fn stop(app: &AppHandle, inner: &mut BufferInner, effects: &mut BufferEffects) {
+    let _ = app;
     // Stop audio first so the WAV headers are finalized before the folder wipe.
     if let Some(mut capture) = inner.audio.take() {
         let _ = crate::recording::audio::stop(&mut capture);
@@ -314,9 +347,7 @@ pub fn stop(app: &AppHandle, inner: &mut BufferInner) {
     }
     inner.audio_started_at = None;
     // The overlay can be captured again once the buffer is gone.
-    if let Some(overlay) = app.try_state::<crate::overlay::OverlayService>() {
-        overlay.set_capture_excluded(app, false);
-    }
+    effects.overlay_excluded = Some(false);
     if let Some(mut child) = inner.child.take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -333,18 +364,20 @@ pub fn stop(app: &AppHandle, inner: &mut BufferInner) {
     inner.message = None;
     inner.state = Some(BufferState::Idle);
     inner.target_pid = None;
+    inner.target_hwnd = None;
+    inner.active_filter = None;
     inner.source_dimensions = None;
     inner.active_settings = None;
     inner.bookmarks.clear();
     inner.started_at = None;
     inner.retry_count = 0;
     inner.last_attempt = None;
-    let _ = app.emit("clip-buffer-stopped", ());
+    effects.stopped = true;
 }
 
 /// Called periodically by the session monitor. Scans the segment folder so the
 /// status command reflects the real buffer, and surfaces an encoder that died.
-pub fn tick(app: &AppHandle, inner: &mut BufferInner, settings: &ClipSettings) {
+pub fn tick(app: &AppHandle, inner: &mut BufferInner, settings: &ClipSettings, effects: &mut BufferEffects) {
     if inner.child.is_none() {
         return;
     }
@@ -360,18 +393,41 @@ pub fn tick(app: &AppHandle, inner: &mut BufferInner, settings: &ClipSettings) {
                 .next_back()
                 .unwrap_or("the encoder stopped unexpectedly");
             let _ = status;
-            stop(app, inner);
+            stop(app, inner, effects);
             set_error(inner, &format!("The clip buffer stopped: {detail}"));
             return;
         }
     }
+    let current_filter = app
+        .try_state::<crate::game_filter::GameFilterService>()
+        .and_then(|service| service.capture_filter_chain(app));
+    let target_changed = resolve_game_capture(app, inner.game_id.as_deref(), None)
+        .map(|target| {
+            inner.target_pid != Some(target.pid) || inner.target_hwnd != Some(target.window.hwnd)
+        })
+        .unwrap_or(false);
+    if inner.active_filter != current_filter || target_changed {
+        if let (Some(game_id), Some(game_name), Some(session_id)) = (
+            inner.game_id.clone(),
+            inner.game_name.clone(),
+            inner.session_id.clone(),
+        ) {
+            start_for_session(app, inner, settings, &game_id, &game_name, &session_id, effects);
+        }
+        return;
+    }
     refresh_segments(inner, settings);
 }
 
-pub fn apply_settings(app: &AppHandle, inner: &mut BufferInner, settings: &ClipSettings) {
+pub fn apply_settings(
+    app: &AppHandle,
+    inner: &mut BufferInner,
+    settings: &ClipSettings,
+    effects: &mut BufferEffects,
+) {
     if !settings.enabled {
         if inner.child.is_some() {
-            stop(app, inner);
+            stop(app, inner, effects);
         }
         return;
     }
@@ -381,6 +437,9 @@ pub fn apply_settings(app: &AppHandle, inner: &mut BufferInner, settings: &ClipS
         inner.game_name.clone(),
         inner.session_id.clone(),
     ) {
+        let current_filter = app
+            .try_state::<crate::game_filter::GameFilterService>()
+            .and_then(|service| service.capture_filter_chain(app));
         let restart_required = inner.active_settings.as_ref().map_or(true, |active| {
             active.bitrate_mbps != settings.bitrate_mbps
                 || active.encoder != settings.encoder
@@ -388,18 +447,15 @@ pub fn apply_settings(app: &AppHandle, inner: &mut BufferInner, settings: &ClipS
                 || active.microphone != settings.microphone
                 || active.frame_mode != settings.frame_mode
                 || active.fit_background != settings.fit_background
-        });
+        }) || inner.active_filter != current_filter;
         if !restart_required {
             inner.active_settings = Some(settings.clone());
             refresh_segments(inner, settings);
-            if let Some(overlay) = app.try_state::<crate::overlay::OverlayService>() {
-                overlay.set_capture_excluded(app, !settings.include_overlay);
-            }
+            effects.overlay_excluded = Some(!settings.include_overlay);
             return;
         }
-        let pid = inner.target_pid;
-        stop(app, inner);
-        start_for_session(app, inner, settings, &game_id, &game_name, &session_id, pid);
+        stop(app, inner, effects);
+        start_for_session(app, inner, settings, &game_id, &game_name, &session_id, effects);
     }
 }
 
@@ -415,73 +471,121 @@ fn fail(inner: &mut BufferInner, message: &str) {
     inner.retry_count = inner.retry_count.saturating_add(1);
 }
 
-fn resolve_encoder(ffmpeg: &Path, settings: &ClipSettings) -> Result<&'static str, String> {
-    let candidates: &[&str] = match settings.encoder {
-        crate::clips::ClipEncoder::Auto => &["h264_nvenc", "h264_qsv", "h264_amf"],
-        crate::clips::ClipEncoder::Nvenc => &["h264_nvenc"],
-        crate::clips::ClipEncoder::QuickSync => &["h264_qsv"],
-        crate::clips::ClipEncoder::Amf => &["h264_amf"],
-        crate::clips::ClipEncoder::Cpu => {
-            return Err("Instant replay requires an available hardware H.264 encoder.".to_string())
+/// Resolves the hardware encoder for the buffer.
+///
+/// `ClipEncoder::Cpu` used to return an error ("requires a hardware encoder"),
+/// which is what surfaced as "no encoder" in the UI even though NVENC was
+/// available: the error left `inner.encoder` at `None` forever. CPU encoding is
+/// now silently upgraded to the best available hardware encoder instead, and
+/// the reason is recorded in `message` so the UI can explain it.
+fn resolve_encoder(ffmpeg: &Path, settings: &ClipSettings) -> Result<HwEncoder, String> {
+    let vendor = pipeline::detect_vendor(0);
+    let candidates: Vec<HwEncoder> = match settings.encoder {
+        crate::clips::ClipEncoder::Auto | crate::clips::ClipEncoder::Cpu => {
+            pipeline::encoder_candidates(vendor).to_vec()
         }
+        crate::clips::ClipEncoder::Nvenc => vec![HwEncoder::Nvenc],
+        crate::clips::ClipEncoder::QuickSync => vec![HwEncoder::Qsv],
+        crate::clips::ClipEncoder::Amf => vec![HwEncoder::Amf],
     };
-    for name in candidates {
-        if !encoder_works(ffmpeg, name) {
-            continue;
+    for encoder in candidates {
+        if encoder_works(ffmpeg, encoder.name()) {
+            return Ok(encoder);
         }
-        return Ok(match *name {
-            "h264_nvenc" => "h264_nvenc",
-            "h264_qsv" => "h264_qsv",
-            "h264_amf" => "h264_amf",
-            _ => unreachable!(),
-        });
     }
     Err(format!(
-        "The {} hardware encoder is not available in the bundled ffmpeg.",
-        settings.encoder.label()
+        "No hardware H.264 encoder is available (looked for NVENC, Quick Sync and AMF). \
+         Install or update the {} GPU driver.",
+        vendor.label()
     ))
 }
 
-/// Builds the rolling-segment ffmpeg command.
+/// Builds the rolling-segment ffmpeg command on the GPU.
+///
+/// Segments are still 1 s MP4s so `clip_save` can concat with `-c copy`, but
+/// capture now uses `gfxcapture` (no DWM back-pressure) and all format work
+/// stays on the GPU.
 pub(crate) fn build_segment_args(
     settings: &ClipSettings,
-    encoder: &str,
-    output_index: u32,
-    crop: Option<crate::recording::CropRect>,
+    encoder: HwEncoder,
+    source: &CaptureSource,
+    vendor: GpuVendor,
     dir: &Path,
+    color_filter: Option<&str>,
 ) -> Vec<OsString> {
-    let filter = build_video_filter(settings.frame_mode, settings.fit_background);
+    // Framing is done by `gfxcapture` itself on the GPU (resize_mode), so the
+    // common modes need zero per-frame filters. Only the blurred-background
+    // mode needs a composite graph.
+    let use_blur = settings.frame_mode == ClipFrameMode::Fit
+        && settings.fit_background == FitBackground::Blur;
+    let framing = match settings.frame_mode {
+        ClipFrameMode::Stretch => pipeline::Framing::Stretch,
+        ClipFrameMode::Crop => pipeline::Framing::Crop,
+        // Letterboxed fit; the blur variant captures native and composites.
+        ClipFrameMode::Fit if use_blur => pipeline::Framing::Native,
+        ClipFrameMode::Fit => pipeline::Framing::FitLetterbox,
+    };
 
     let mut args: Vec<OsString> = Vec::new();
     let mut push = |value: &str| args.push(OsString::from(value));
 
-    for value in ["-hide_banner", "-loglevel", "error", "-nostdin"] {
+    for value in ["-hide_banner", "-loglevel", "error", "-nostats", "-nostdin"] {
         push(value);
     }
+
+    // Derived-surface conversions need the D3D11 device initialised first.
+    match encoder {
+        HwEncoder::Qsv => {
+            push("-init_hw_device");
+            push("d3d11va=d3d");
+        }
+        HwEncoder::Nvenc => {
+            push("-init_hw_device");
+            push("d3d11va=d3d");
+            push("-init_hw_device");
+            push("cuda=cuda:d3d");
+        }
+        HwEncoder::Amf => {}
+    }
+
     push("-f");
     push("lavfi");
     push("-i");
-    let input = match crop {
-        Some(crop) => format!(
-            "ddagrab=output_idx={output_index}:framerate=60:video_size={}x{}:offset_x={}:offset_y={}:dup_frames=1",
-            crop.width, crop.height, crop.x, crop.y
-        ),
-        None => format!("ddagrab=output_idx={output_index}:framerate=60:dup_frames=1"),
-    };
-    push(&input);
-    push("-filter_complex");
-    push(&filter);
-    push("-map");
-    push("[vout]");
+    push(&pipeline::capture_input(source, framing, 60));
+
+    if use_blur {
+        // The blur composite must run on frames this encoder can consume. When
+        // the encoder has no hardware overlay (AMF) or the derive is
+        // unavailable, fall back to the plain software blur graph — the buffer
+        // probes the candidate first, so a failure here cannot go unnoticed.
+        let color = color_filter
+            .filter(|chain| !chain.trim().is_empty())
+            .map(|chain| format!(",{chain}"))
+            .unwrap_or_default();
+        let filter = pipeline::blur_filter(encoder, color_filter).unwrap_or_else(|| {
+            format!(
+                "[0:v]hwdownload,format=bgra{color},split=2[bg][fg];\
+                 [bg]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,\
+                 boxblur=20:2,format=nv12[background];\
+                 [fg]scale=1920:1080:force_original_aspect_ratio=decrease,format=nv12[foreground];\
+                 [background][foreground]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=60[vout]"
+            )
+        });
+        push("-filter_complex");
+        push(&filter);
+        push("-map");
+        push("[vout]");
+    } else if let Some(chain) = color_filter.filter(|chain| !chain.trim().is_empty()) {
+        push("-vf");
+        push(&format!("hwdownload,format=bgra,{chain},format=nv12"));
+    }
     push("-c:v");
-    push(encoder);
+    push(encoder.name());
     for value in encoder_args(encoder, settings.bitrate_bps()) {
         push(&value);
     }
     let gop = "60";
     for value in [
-        "-pix_fmt",
-        "yuv420p",
         "-g",
         gop,
         "-keyint_min",
@@ -514,56 +618,27 @@ pub(crate) fn build_segment_args(
         dir.join(format!("{SEGMENT_NAME_PREFIX}%Y%m%d-%H%M%S.mp4"))
             .into_os_string(),
     );
+    // `vendor` is kept for the diagnostics log; the encoder choice already
+    // encodes the vendor decision, so nothing else is needed here.
+    let _ = vendor;
     args
 }
 
-fn build_video_filter(frame_mode: ClipFrameMode, fit_background: FitBackground) -> String {
-    let source = "[0:v]hwdownload,format=bgra[src];";
-    let framing = match frame_mode {
-        ClipFrameMode::Fit if fit_background == FitBackground::Blur => "[src]split=2[bg][fg];\
-             [bg]scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,\
-             crop=1920:1080,boxblur=20:10,eq=brightness=-0.35[background];\
-             [fg]scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos[foreground];\
-             [background][foreground]overlay=(W-w)/2:(H-h)/2:shortest=1,\
-             fps=60,format=nv12[vout]"
-            .to_string(),
-        ClipFrameMode::Fit => {
-            "[src]scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,\
-             pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=60,format=nv12[vout]"
-                .to_string()
-        }
-        ClipFrameMode::Crop => {
-            "[src]scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,\
-             crop=1920:1080,fps=60,format=nv12[vout]"
-                .to_string()
-        }
-        ClipFrameMode::Stretch => {
-            "[src]scale=1920:1080:flags=lanczos,fps=60,format=nv12[vout]".to_string()
-        }
-    };
-    format!("{source}{framing}")
-}
-
-fn encoder_args(encoder: &str, bitrate: u32) -> Vec<String> {
+fn encoder_args(encoder: HwEncoder, bitrate: u32) -> Vec<String> {
     let bitrate = bitrate.to_string();
     let mut values: Vec<String> = match encoder {
-        "h264_nvenc" => vec!["-preset", "p4", "-tune", "hq", "-rc", "vbr"]
+        HwEncoder::Nvenc => vec!["-preset", "p4", "-tune", "hq", "-rc", "vbr"]
             .into_iter()
             .map(str::to_string)
             .collect(),
-        "h264_qsv" => vec!["-preset", "veryfast"]
+        HwEncoder::Qsv => vec!["-preset", "veryfast"]
             .into_iter()
             .map(str::to_string)
             .collect(),
-        "h264_amf" => vec!["-quality", "speed", "-rc", "cbr"]
+        HwEncoder::Amf => vec!["-quality", "speed", "-rc", "cbr"]
             .into_iter()
             .map(str::to_string)
             .collect(),
-        "libx264" => vec!["-preset", "veryfast"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
     };
     values.push("-b:v".to_string());
     values.push(bitrate.clone());
@@ -664,13 +739,44 @@ pub fn refresh_segments(inner: &mut BufferInner, settings: &ClipSettings) {
 // Save
 // ---------------------------------------------------------------------------
 
-pub fn save(
+/// Outcome of the locked phase of a clip save.
+pub enum SaveStart {
+    /// Enough finished segments were selected; run [`finish_save`] unlocked.
+    Ready(Box<SavePlan>),
+    /// The buffer encoder died; the buffer was stopped and `message` explains it.
+    Stopped(String),
+}
+
+/// Self-contained description of a clip to write. Inputs were snapshotted
+/// under the buffer lock, but the plan itself holds no lock and owns no
+/// references into [`BufferInner`].
+pub struct SavePlan {
+    ffmpeg: PathBuf,
+    selected: Vec<Segment>,
+    system_wav: Option<PathBuf>,
+    mic_wav: Option<PathBuf>,
+    audio_offset: f64,
+    audio_duration: f64,
+    markers: Vec<f64>,
+    game_id: Option<String>,
+    game_name: String,
+    session_id: Option<String>,
+    source_dimensions: Option<(u32, u32)>,
+    offset_in_session_s: i64,
+    clip_end: Option<SystemTime>,
+    settings: ClipSettings,
+}
+
+/// Locked phase of a save: validates the buffer, picks segments and snapshots
+/// everything [`finish_save`] needs. Does no ffmpeg work.
+pub fn prepare_save(
     app: &AppHandle,
     inner: &mut BufferInner,
     settings: &ClipSettings,
     pre_seconds: u32,
-    post_seconds: u32,
-) -> Result<Clip, String> {
+    requested_at: SystemTime,
+    effects: &mut BufferEffects,
+) -> Result<SaveStart, String> {
     if inner.child.is_none() {
         return Err("The clip buffer is not running. Start a game to record clips.".to_string());
     }
@@ -680,8 +786,8 @@ pub fn save(
                 .message
                 .clone()
                 .unwrap_or_else(|| "The clip buffer encoder stopped.".to_string());
-            stop(app, inner);
-            return Err(message);
+            stop(app, inner, effects);
+            return Ok(SaveStart::Stopped(message));
         }
     }
 
@@ -692,21 +798,10 @@ pub fn save(
             .saturating_sub(settings.post_roll_seconds)
             .max(1),
     );
-    let post = post_seconds.min(10);
-    let requested_at = SystemTime::now();
     let cutoff = requested_at
         .checked_sub(Duration::from_secs(u64::from(pre)))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    // Post-roll: keep recording, then re-scan the segment folder.
-    if post > 0 {
-        let deadline =
-            Instant::now() + Duration::from_secs(u64::from(post) + u64::from(SEGMENT_SECONDS));
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(250));
-            refresh_segments(inner, settings);
-        }
-    }
     refresh_segments(inner, settings);
 
     if inner.segments.len() < 2 {
@@ -761,43 +856,13 @@ pub fn save(
     let ffmpeg = resolve_ffmpeg_path()
         .ok_or_else(|| "The bundled ffmpeg executable could not be found.".to_string())?;
 
-    let game_name = inner
-        .game_name
-        .clone()
-        .unwrap_or_else(|| "Game".to_string());
-    let game_id = inner.game_id.clone();
-    let session_id = inner.session_id.clone();
-    let game_dir = clips_dir(app, settings)?.join(sanitize_component(&game_name));
-    std::fs::create_dir_all(&game_dir)
-        .map_err(|error| format!("Could not create the game clips folder: {error}"))?;
-
-    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let output = game_dir.join(format!("{}_{}.mp4", sanitize_component(&game_name), stamp));
-    let list_path = game_dir.join(format!(".concat-{}.txt", uuid::Uuid::new_v4()));
-
-    let mut list = String::new();
-    for segment in &selected {
-        // The concat demuxer is happiest with forward slashes on Windows.
-        let path = segment.path.to_string_lossy().replace('\\', "/");
-        let escaped = path.replace('\'', "'\\''");
-        list.push_str(&format!("file '{escaped}'\n"));
-    }
-    std::fs::write(&list_path, list)
-        .map_err(|error| format!("Could not prepare the clip concat list: {error}"))?;
-
-    let result = run_concat(&ffmpeg, &list_path, &output);
-    let _ = std::fs::remove_file(&list_path);
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&output);
-        return Err(error);
-    }
-
-    // Audio: cut the rolling WAV to the same window and mux it in.
+    // Audio: trim the rolling WAVs to the same window at finish time.
     let audio_dir = inner.dir.clone().unwrap_or_default();
-    let system_wav = audio_dir.join("system.wav");
-    let mic_wav = audio_dir.join("mic.wav");
-    let has_audio = inner.audio.is_some() && system_wav.is_file();
-    let has_mic = inner.microphone.is_some() && mic_wav.is_file();
+    let system_wav_path = audio_dir.join("system.wav");
+    let mic_wav_path = audio_dir.join("mic.wav");
+    let system_wav =
+        (inner.audio.is_some() && system_wav_path.is_file()).then_some(system_wav_path);
+    let mic_wav = (inner.microphone.is_some() && mic_wav_path.is_file()).then_some(mic_wav_path);
     let audio_started = inner.audio_started_at;
 
     // Offset of the clip start inside the rolling WAV.
@@ -811,15 +876,75 @@ pub fn save(
         .unwrap_or(0.0)
         .max(0.0);
     let audio_duration = selected.iter().map(|segment| segment.duration).sum::<f64>();
-    let muxed = output.with_extension("mux.mp4");
-    if let Err(error) = mux_audio(
-        &ffmpeg,
-        &output,
-        has_audio.then_some(system_wav.as_path()),
-        has_mic.then_some(mic_wav.as_path()),
-        settings.microphone_level,
+
+    let offset_in_session_s = inner
+        .started_at
+        .map(|started| started.elapsed().as_secs() as i64)
+        .unwrap_or(0);
+
+    Ok(SaveStart::Ready(Box::new(SavePlan {
+        ffmpeg,
+        selected,
+        system_wav,
+        mic_wav,
         audio_offset,
         audio_duration,
+        markers,
+        game_id: inner.game_id.clone(),
+        game_name: inner
+            .game_name
+            .clone()
+            .unwrap_or_else(|| "Game".to_string()),
+        session_id: inner.session_id.clone(),
+        source_dimensions: inner.source_dimensions,
+        offset_in_session_s,
+        clip_end,
+        settings: settings.clone(),
+    })))
+}
+
+/// Unlocked phase of a save: concat, audio mux, sanity checks, thumbnail and
+/// library insert. Emits nothing; the caller emits after this returns.
+pub fn finish_save(
+    app: &AppHandle,
+    plan: SavePlan,
+) -> Result<(Clip, Option<SystemTime>), String> {
+    let ffmpeg = &plan.ffmpeg;
+    let game_name = &plan.game_name;
+    let game_dir = clips_dir(app, &plan.settings)?.join(sanitize_component(game_name));
+    std::fs::create_dir_all(&game_dir)
+        .map_err(|error| format!("Could not create the game clips folder: {error}"))?;
+
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+    let output = game_dir.join(format!("{}_{}.mp4", sanitize_component(game_name), stamp));
+    let list_path = game_dir.join(format!(".concat-{}.txt", uuid::Uuid::new_v4()));
+
+    let mut list = String::new();
+    for segment in &plan.selected {
+        // The concat demuxer is happiest with forward slashes on Windows.
+        let path = segment.path.to_string_lossy().replace('\\', "/");
+        let escaped = path.replace('\'', "'\\''");
+        list.push_str(&format!("file '{escaped}'\n"));
+    }
+    std::fs::write(&list_path, list)
+        .map_err(|error| format!("Could not prepare the clip concat list: {error}"))?;
+
+    let result = run_concat(ffmpeg, &list_path, &output);
+    let _ = std::fs::remove_file(&list_path);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&output);
+        return Err(error);
+    }
+
+    let muxed = output.with_extension("mux.mp4");
+    if let Err(error) = mux_audio(
+        ffmpeg,
+        &output,
+        plan.system_wav.as_deref(),
+        plan.mic_wav.as_deref(),
+        plan.settings.microphone_level,
+        plan.audio_offset,
+        plan.audio_duration,
         &muxed,
     ) {
         let _ = std::fs::remove_file(&output);
@@ -832,67 +957,59 @@ pub fn save(
         .map_err(|error| format!("Could not finish the clip audio mux: {error}"))?;
 
     // Black-frame guard: a nearly black clip means capture did not work.
-    if let Err(error) = ensure_not_black(&ffmpeg, &output) {
+    if let Err(error) = ensure_not_black(ffmpeg, &output) {
         let _ = std::fs::remove_file(&output);
         return Err(error);
     }
 
-    let thumb = extract_thumbnail(&ffmpeg, &output);
+    let thumb = extract_thumbnail(ffmpeg, &output);
     let size_bytes = std::fs::metadata(&output)
         .map(|meta| meta.len())
         .unwrap_or(0) as i64;
-    let duration_s = probe_duration(&ffmpeg, &output)
-        .unwrap_or_else(|| selected.iter().map(|segment| segment.duration).sum());
-
-    let offset_in_session_s = inner
-        .started_at
-        .map(|started| started.elapsed().as_secs() as i64)
-        .unwrap_or(0);
+    let duration_s = probe_duration(ffmpeg, &output)
+        .unwrap_or_else(|| plan.selected.iter().map(|segment| segment.duration).sum());
 
     let clip = Clip {
         id: uuid::Uuid::new_v4().to_string(),
-        game_id: game_id.clone(),
-        game_name: Some(game_name.clone()),
-        session_id: session_id.clone(),
+        game_id: plan.game_id.clone(),
+        game_name: Some(plan.game_name.clone()),
+        session_id: plan.session_id.clone(),
         path: output.display().to_string(),
         thumb_path: thumb.as_ref().map(|path| path.display().to_string()),
         duration_s,
         size_bytes,
-        offset_in_session_s,
+        offset_in_session_s: plan.offset_in_session_s,
         favorite: false,
         created_at: chrono::Utc::now().to_rfc3339(),
         kind: ClipKind::Recording,
         parent_id: None,
-        source_width: inner.source_dimensions.map(|dimensions| dimensions.0),
-        source_height: inner.source_dimensions.map(|dimensions| dimensions.1),
-        frame_mode: settings.frame_mode,
-        markers,
+        source_width: plan.source_dimensions.map(|dimensions| dimensions.0),
+        source_height: plan.source_dimensions.map(|dimensions| dimensions.1),
+        frame_mode: plan.settings.frame_mode,
+        markers: plan.markers,
         edit: None,
     };
 
     let state = app.try_state::<AppState>().ok_or_else(|| {
         "The clip was saved, but the launcher database is unavailable.".to_string()
     })?;
-    let conn = db::lock_mutex(&state.db).map_err(|error| {
-        format!("The clip was saved, but could not be added to the library: {error}")
-    })?;
-    crate::clips::commands::insert_clip(&conn, &clip).map_err(|error| {
-        format!("The clip was saved, but could not be added to the library: {error}")
-    })?;
-
-    let _ = app.emit(EVENT_SAVED, &clip);
-    if let Some(end) = clip_end {
-        inner.bookmarks.retain(|marker| *marker > end);
+    {
+        let conn = db::lock_mutex(&state.db).map_err(|error| {
+            format!("The clip was saved, but could not be added to the library: {error}")
+        })?;
+        crate::clips::commands::insert_clip(&conn, &clip).map_err(|error| {
+            format!("The clip was saved, but could not be added to the library: {error}")
+        })?;
     }
 
     // Storage cap: delete the oldest non-favorite clips when over the limit.
-    let max_bytes = u64::from(settings.max_storage_gb) * 1024 * 1024 * 1024;
+    let max_bytes = u64::from(plan.settings.max_storage_gb) * 1024 * 1024 * 1024;
     let removed = crate::clips::edit::cleanup_overflow(app, max_bytes);
     if removed > 0 {
         eprintln!("[clips] auto-cleanup removed {removed} clip(s) over the storage limit");
     }
 
-    Ok(clip)
+    Ok((clip, plan.clip_end))
 }
 
 /// Muxes the trimmed audio track(s) into the clip.
@@ -1088,7 +1205,7 @@ fn ensure_not_black(ffmpeg: &Path, clip: &Path) -> Result<(), String> {
     }
 }
 
-fn extract_thumbnail(ffmpeg: &Path, clip: &Path) -> Option<PathBuf> {
+pub(crate) fn extract_thumbnail(ffmpeg: &Path, clip: &Path) -> Option<PathBuf> {
     let thumb = clip.with_extension("jpg");
     let mut command = Command::new(ffmpeg);
     command
@@ -1219,73 +1336,181 @@ mod tests {
 
     #[test]
     fn segment_args_request_one_second_keyframes_and_segment_muxer() {
-        let settings = ClipSettings::default();
-        let args = build_segment_args(&settings, "h264_nvenc", 1, None, Path::new("C:\\buf"));
+        // Crop framing keeps this test on the plain GPU path (no blur graph).
+        let settings = ClipSettings {
+            frame_mode: ClipFrameMode::Crop,
+            ..ClipSettings::default()
+        };
+        let source = CaptureSource::Monitor { index: 1 };
+        let args = build_segment_args(
+            &settings,
+            HwEncoder::Nvenc,
+            &source,
+            GpuVendor::Nvidia,
+            Path::new("C:\\buf"),
+            None,
+        );
         let args = strings(&args);
 
-        assert!(args.contains(&"ddagrab=output_idx=1:framerate=60:dup_frames=1".to_string()));
+        assert!(args.iter().any(|arg| arg.starts_with("gfxcapture=")));
+        assert!(args.iter().any(|arg| arg.contains("monitor_idx=1")));
         assert!(args.contains(&"segment".to_string()));
         assert!(args.contains(&"1".to_string()));
         assert!(args.contains(&"expr:gte(t,n_forced*1)".to_string()));
         assert!(args.windows(2).any(|pair| pair == ["-r", "60"]));
         assert!(args.contains(&"cfr".to_string()));
-        assert!(args.contains(&"[vout]".to_string()));
         assert_eq!(
             args.last(),
             Some(&"C:\\buf\\seg-%Y%m%d-%H%M%S.mp4".to_string())
         );
         assert!(args.contains(&"h264_nvenc".to_string()));
+        // No CPU frame downloads and no software encoder in the segment pipeline.
+        assert!(!args.iter().any(|arg| arg.contains("hwdownload")));
+        assert!(!args.contains(&"libx264".to_string()));
+        // Capture is a lavfi source filter, not an input format.
+        assert!(args.windows(2).any(|pair| pair == ["-f", "lavfi"]));
     }
 
     #[test]
-    fn segment_args_capture_the_client_crop_at_fixed_output_size() {
+    fn segment_args_target_the_game_window_and_stay_on_the_gpu() {
         let settings = ClipSettings {
             height: 1080,
             fps: 30,
+            // Black letterbox keeps the framing inside gfxcapture, not in a graph.
+            frame_mode: ClipFrameMode::Fit,
+            fit_background: FitBackground::Black,
             ..ClipSettings::default()
         };
-        let crop = crate::recording::CropRect {
-            x: 10,
-            y: 20,
-            width: 1280,
-            height: 720,
+        let source = CaptureSource::Window {
+            title: "Naraka: Bladepoint".to_string(),
+            hwnd: 0,
         };
         let args = strings(&build_segment_args(
             &settings,
-            "h264_qsv",
-            0,
-            Some(crop),
+            HwEncoder::Qsv,
+            &source,
+            GpuVendor::Intel,
             Path::new("C:\\buf"),
+            None,
         ));
         let input = args
             .iter()
-            .find(|arg| arg.contains("ddagrab="))
+            .find(|arg| arg.contains("window_title="))
             .expect("input present");
-        assert!(input.contains("video_size=1280x720"));
-        assert!(input.contains("offset_x=10:offset_y=20"));
-        let filter = args
+        assert!(input.contains("window_title=^Naraka: Bladepoint$"));
+        // Framing happens inside gfxcapture (GPU), not in a filter graph.
+        let framing = args
             .iter()
-            .find(|arg| arg.contains("hwdownload"))
-            .expect("filter present");
-        assert!(filter.contains("scale=1920:1080"));
+            .find(|arg| arg.contains("resize_mode"))
+            .expect("framing present");
+        assert!(framing.contains("1920"));
+        // The plain modes add no filter graph at all.
+        assert!(!args.iter().any(|arg| arg.contains("hwdownload")));
         assert!(args.contains(&"60".to_string()));
     }
 
     #[test]
-    fn frame_modes_always_produce_a_1080p_canvas() {
-        let blur_fit = build_video_filter(ClipFrameMode::Fit, FitBackground::Blur);
-        assert!(blur_fit.contains("boxblur=20:10"));
-        assert!(blur_fit.contains("scale=1920:1080"));
+    fn active_color_filter_is_baked_into_segment_graphs() {
+        let chain = "eq=brightness=0.100:contrast=1.100";
+        let settings = ClipSettings {
+            frame_mode: ClipFrameMode::Crop,
+            ..ClipSettings::default()
+        };
+        let args = strings(&build_segment_args(
+            &settings,
+            HwEncoder::Nvenc,
+            &CaptureSource::Monitor { index: 0 },
+            GpuVendor::Nvidia,
+            Path::new("C:\\buf"),
+            Some(chain),
+        ));
+        let filter = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .and_then(|index| args.get(index + 1))
+            .expect("filter graph present");
+        assert_eq!(filter, &format!("hwdownload,format=bgra,{chain},format=nv12"));
 
-        let black_fit = build_video_filter(ClipFrameMode::Fit, FitBackground::Black);
-        assert!(black_fit.contains("pad=1920:1080"));
+        let blur_settings = ClipSettings {
+            frame_mode: ClipFrameMode::Fit,
+            fit_background: FitBackground::Blur,
+            ..ClipSettings::default()
+        };
+        let blur = strings(&build_segment_args(
+            &blur_settings,
+            HwEncoder::Amf,
+            &CaptureSource::Monitor { index: 0 },
+            GpuVendor::Amd,
+            Path::new("C:\\buf"),
+            Some(chain),
+        ));
+        let graph = blur
+            .iter()
+            .find(|arg| arg.contains("boxblur"))
+            .expect("blur graph present");
+        assert!(graph.contains(&format!("hwdownload,format=bgra,{chain},split=2")));
+    }
 
-        let crop = build_video_filter(ClipFrameMode::Crop, FitBackground::Black);
-        assert!(crop.contains("force_original_aspect_ratio=increase"));
-        assert!(crop.contains("crop=1920:1080"));
+    #[test]
+    fn frame_modes_map_to_gfxcapture_resize_modes() {
+        let input_for = |frame_mode: ClipFrameMode, background: FitBackground| {
+            let settings = ClipSettings {
+                frame_mode,
+                fit_background: background,
+                ..ClipSettings::default()
+            };
+            let source = CaptureSource::Monitor { index: 0 };
+            let args = strings(&build_segment_args(
+                &settings,
+                HwEncoder::Nvenc,
+                &source,
+                GpuVendor::Nvidia,
+                Path::new("C:\\buf"),
+                None,
+            ));
+            args.iter()
+                .find(|arg| arg.contains("gfxcapture="))
+                .expect("input present")
+                .clone()
+        };
 
-        let stretch = build_video_filter(ClipFrameMode::Stretch, FitBackground::Black);
-        assert!(stretch.contains("scale=1920:1080:flags=lanczos"));
+        // Stretch rescales to the canvas.
+        assert!(input_for(ClipFrameMode::Stretch, FitBackground::Black)
+            .contains("resize_mode=scale"));
+        // Fit letterboxes (aspect-preserving scale).
+        assert!(input_for(ClipFrameMode::Fit, FitBackground::Black)
+            .contains("resize_mode=scale_aspect"));
+        // Crop fills and cuts the overflow.
+        assert!(input_for(ClipFrameMode::Crop, FitBackground::Black)
+            .contains("resize_mode=crop"));
+        // Blur captures native and composites in a filter graph.
+        let blur = input_for(ClipFrameMode::Fit, FitBackground::Blur);
+        assert!(!blur.contains("resize_mode"));
+    }
+
+    #[test]
+    fn blur_mode_gets_a_composite_graph_with_a_vout_label() {
+        let settings = ClipSettings {
+            frame_mode: ClipFrameMode::Fit,
+            fit_background: FitBackground::Blur,
+            ..ClipSettings::default()
+        };
+        let source = CaptureSource::Monitor { index: 0 };
+        let args = strings(&build_segment_args(
+            &settings,
+            HwEncoder::Qsv,
+            &source,
+            GpuVendor::Intel,
+            Path::new("C:\\buf"),
+            None,
+        ));
+        let filter = args
+            .iter()
+            .find(|arg| arg.contains("boxblur"))
+            .expect("blur graph present");
+        assert!(filter.contains("[vout]"));
+        assert!(filter.contains("overlay_qsv") || filter.contains("overlay"));
+        assert!(args.contains(&"[vout]".to_string()));
     }
 
     #[test]
@@ -1329,17 +1554,18 @@ mod tests {
     }
 
     #[test]
-    fn overlay_inclusion_defaults_on_and_migrates_existing_settings() {
-        assert!(ClipSettings::default().include_overlay);
+    fn overlay_inclusion_defaults_off_and_migrates_existing_settings() {
+        // Capturing the overlay costs extra compositing work; the default is off.
+        assert!(!ClipSettings::default().include_overlay);
 
         let legacy = ClipSettings {
-            version: 1,
-            include_overlay: false,
+            version: 2,
+            include_overlay: true,
             ..ClipSettings::default()
         };
         let migrated = super::super::migrate_settings(legacy);
-        assert!(migrated.include_overlay);
-        assert_eq!(migrated.version, 2);
+        assert!(!migrated.include_overlay);
+        assert_eq!(migrated.version, 3);
     }
 
     #[test]

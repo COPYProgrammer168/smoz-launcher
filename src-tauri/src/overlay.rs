@@ -1,10 +1,10 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tauri_plugin_store::StoreExt;
 
@@ -14,14 +14,19 @@ use crate::state::{AppState, TrackedGame};
 const STORE_FILE: &str = "overlay-settings.json";
 const STORE_KEY: &str = "overlay";
 const WINDOW_LABEL: &str = "overlay";
-const SETTINGS_WINDOW_LABEL: &str = "overlay-settings";
+pub const SETTINGS_WINDOW_LABEL: &str = "overlay-settings";
+pub const FILTER_WINDOW_LABEL: &str = "filter";
 const EVENT_TOAST: &str = "overlay-toast";
 const EVENT_STATUS: &str = "overlay-status";
 const EVENT_SETTINGS: &str = "overlay-settings";
 const EVENT_PANEL: &str = "overlay-settings-panel";
+const EVENT_FILTER_PANEL: &str = "filter-panel";
 const PANEL_HOTKEY: &str = "Alt+Z";
+const FILTER_PANEL_HOTKEY: &str = "Alt+F3";
 const SETTINGS_PANEL_WIDTH: f64 = 380.0;
 const SETTINGS_PANEL_HEIGHT: f64 = 720.0;
+const FILTER_PANEL_WIDTH: f64 = 420.0;
+const FILTER_PANEL_HEIGHT: f64 = 660.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +152,8 @@ pub struct OverlaySettings {
     pub always_animate: bool,
     /// Low impact mode disables all frame animation.
     pub low_impact: bool,
+    /// Hide the launcher window to the tray when a game session starts.
+    pub hide_launcher_on_game: bool,
     /// Overlay scale in percent (50..=250).
     pub scale: u16,
     /// Scale the whole HUD box with the text (uniform zoom). When false, only
@@ -175,6 +182,7 @@ impl Default for OverlaySettings {
             background_opacity: 82,
             always_animate: false,
             low_impact: false,
+            hide_launcher_on_game: true,
             scale: 100,
             scale_box: true,
             settings_version: default_settings_version(),
@@ -240,6 +248,7 @@ pub struct OverlayStatus {
     pub settings: OverlaySettings,
     pub visible: bool,
     pub settings_panel_open: bool,
+    pub filter_panel_open: bool,
     pub game_running: bool,
     pub game_window_found: bool,
     pub exclusive_fullscreen: bool,
@@ -254,6 +263,8 @@ pub struct OverlayService {
     desired_visible: AtomicBool,
     settings_panel_open: AtomicBool,
     settings_panel_toggle_pending: AtomicBool,
+    filter_panel_open: AtomicBool,
+    filter_panel_toggle_pending: AtomicBool,
     hide_at: Mutex<Option<Instant>>,
     content_size: Mutex<(f64, f64)>,
     hotkey_error: Mutex<Option<String>>,
@@ -261,6 +272,15 @@ pub struct OverlayService {
     registered: Mutex<Vec<String>>,
     last_status: Mutex<Option<OverlayStatus>>,
     shutdown: Arc<AtomicBool>,
+    /// Cached raw HWNDs for the launcher-owned windows. Reading these never
+    /// calls back into the main thread, so background threads (clip buffer,
+    /// recorder, monitor) can use them without risking a deadlock.
+    overlay_hwnd: AtomicIsize,
+    settings_hwnd: AtomicIsize,
+    filter_hwnd: AtomicIsize,
+    /// Capture exclusion requests owned by the clip buffer and the recorder.
+    clips_capture_excluded: AtomicBool,
+    recorder_capture_excluded: AtomicBool,
 }
 
 impl OverlayService {
@@ -270,6 +290,8 @@ impl OverlayService {
             desired_visible: AtomicBool::new(false),
             settings_panel_open: AtomicBool::new(false),
             settings_panel_toggle_pending: AtomicBool::new(false),
+            filter_panel_open: AtomicBool::new(false),
+            filter_panel_toggle_pending: AtomicBool::new(false),
             hide_at: Mutex::new(None),
             content_size: Mutex::new((280.0, 96.0)),
             hotkey_error: Mutex::new(None),
@@ -277,6 +299,11 @@ impl OverlayService {
             registered: Mutex::new(Vec::new()),
             last_status: Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
+            overlay_hwnd: AtomicIsize::new(0),
+            settings_hwnd: AtomicIsize::new(0),
+            filter_hwnd: AtomicIsize::new(0),
+            clips_capture_excluded: AtomicBool::new(false),
+            recorder_capture_excluded: AtomicBool::new(false),
         }
     }
 
@@ -296,45 +323,78 @@ impl OverlayService {
             .unwrap_or_default()
     }
 
-    /// Excludes (or re-includes) the overlay window from screen capture.
+    pub fn hide_launcher_on_game(&self) -> bool {
+        self.settings().hide_launcher_on_game
+    }
+
+    /// Excludes (or re-includes) the overlay window from screen capture while
+    /// a clip buffer is running.
     ///
     /// Uses `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so DDAGrab /
     /// Windows Graphics Capture never records the overlay unless the user asked
     /// for it. Failures are non-fatal (older Windows builds, unusual drivers).
+    ///
+    /// Safe to call from any thread: it only touches cached atomics and the
+    /// Win32 affinity API, never the Tauri event loop.
     pub fn set_capture_excluded(&self, app: &AppHandle, excluded: bool) {
+        self.clips_capture_excluded
+            .store(excluded, Ordering::Release);
+        self.apply_capture_affinity(app);
+    }
+
+    /// Same as [`Self::set_capture_excluded`] for the recording feature. The
+    /// overlay is only excluded while at least one owner asks for it.
+    pub fn set_recorder_capture_excluded(&self, app: &AppHandle, excluded: bool) {
+        self.recorder_capture_excluded
+            .store(excluded, Ordering::Release);
+        self.apply_capture_affinity(app);
+    }
+
+    fn apply_capture_affinity(&self, app: &AppHandle) {
         #[cfg(windows)]
         {
-            use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{
                 SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
             };
 
-            let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+            let _ = app;
+            let Some(handle) = raw_hwnd(cached_hwnd(&self.overlay_hwnd)) else {
                 return;
             };
-            let Ok(hwnd) = window.hwnd() else {
-                return;
-            };
+            let excluded = self.clips_capture_excluded.load(Ordering::Acquire)
+                || self.recorder_capture_excluded.load(Ordering::Acquire);
             let affinity = if excluded {
                 WDA_EXCLUDEFROMCAPTURE
             } else {
                 WDA_NONE
             };
-            let result = unsafe {
-                SetWindowDisplayAffinity(HWND(hwnd.0 as *mut core::ffi::c_void), affinity)
-            };
+            let result = unsafe { SetWindowDisplayAffinity(handle, affinity) };
             if let Err(error) = result {
                 eprintln!("[overlay] could not set capture affinity: {error}");
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = (app, excluded);
+            let _ = app;
         }
+    }
+
+    /// Cached raw HWND for one of the launcher's panel windows.
+    pub(crate) fn panel_hwnd(&self, label: &str) -> Option<isize> {
+        let slot = match label {
+            WINDOW_LABEL => &self.overlay_hwnd,
+            SETTINGS_WINDOW_LABEL => &self.settings_hwnd,
+            FILTER_WINDOW_LABEL => &self.filter_hwnd,
+            _ => return None,
+        };
+        cached_hwnd(slot)
     }
 
     pub fn session_started(&self, app: &AppHandle) {
         let settings = self.settings();
+        // The launcher window is hidden by the frontend after the launch
+        // animation has played (commands::launch::hide_launcher_window), so
+        // the launch sequence stays visible instead of being cut off here.
         if settings.enabled && settings.auto_show {
             self.desired_visible.store(true, Ordering::Relaxed);
             self.clear_hide_deadline();
@@ -347,6 +407,11 @@ impl OverlayService {
         if self.settings_panel_open.load(Ordering::Relaxed) {
             if let Err(error) = self.set_settings_panel_open(app, false) {
                 eprintln!("[overlay] could not close settings panel: {error}");
+            }
+        }
+        if self.filter_panel_open.load(Ordering::Relaxed) {
+            if let Err(error) = self.set_filter_panel_open(app, false) {
+                eprintln!("[overlay] could not close filter panel: {error}");
             }
         }
         self.desired_visible.store(false, Ordering::Relaxed);
@@ -362,6 +427,14 @@ impl OverlayService {
         {
             let open = !self.settings_panel_open.load(Ordering::Relaxed);
             self.toggle_settings_panel_async(app, open);
+            return;
+        }
+        if parse_hotkey(FILTER_PANEL_HOTKEY, "Game filter hotkey")
+            .map(|panel| panel.matches(shortcut.mods, shortcut.key))
+            .unwrap_or(false)
+        {
+            let open = !self.filter_panel_open.load(Ordering::Relaxed);
+            self.toggle_filter_panel_async(app, open);
             return;
         }
 
@@ -449,6 +522,131 @@ impl OverlayService {
         self.apply_settings_panel_open(app, open, game)
     }
 
+    pub fn set_filter_panel_open(&self, app: &AppHandle, open: bool) -> Result<(), String> {
+        let game = if open {
+            let tracks = active_tracks(app);
+            if tracks.is_empty() {
+                return Err(
+                    "The game filter is available while a tracked game is running.".into(),
+                );
+            }
+            Some(
+                find_window_for_tracks(&tracks)
+                    .ok_or_else(|| "Could not locate the running game window.".to_string())?,
+            )
+        } else {
+            None
+        };
+        self.apply_filter_panel_open(app, open, game)
+    }
+
+    fn toggle_filter_panel_async(&self, app: &AppHandle, open: bool) {
+        if self
+            .filter_panel_toggle_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let app_handle = app.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("overlay-filter-toggle".into())
+            .spawn(move || {
+                let game = if open {
+                    let tracks = active_tracks(&app_handle);
+                    if tracks.is_empty() {
+                        Err(
+                            "The game filter is available while a tracked game is running."
+                                .to_string(),
+                        )
+                    } else {
+                        find_window_for_tracks(&tracks)
+                            .map(Some)
+                            .ok_or_else(|| "Could not locate the running game window.".to_string())
+                    }
+                } else {
+                    Ok(None)
+                };
+                let main_thread_app = app_handle.clone();
+                if let Err(error) = app_handle.run_on_main_thread(move || {
+                    if let Some(service) = main_thread_app.try_state::<OverlayService>() {
+                        let result = game.and_then(|game| {
+                            service.apply_filter_panel_open(&main_thread_app, open, game)
+                        });
+                        if let Err(error) = result {
+                            eprintln!("[overlay] {error}");
+                            service.emit_toast(&main_thread_app, &error);
+                        }
+                        service
+                            .filter_panel_toggle_pending
+                            .store(false, Ordering::Release);
+                    }
+                }) {
+                    eprintln!("[overlay] could not schedule filter panel toggle: {error}");
+                    if let Some(service) = app_handle.try_state::<OverlayService>() {
+                        service
+                            .filter_panel_toggle_pending
+                            .store(false, Ordering::Release);
+                    }
+                }
+            });
+        if let Err(error) = spawn_result {
+            self.filter_panel_toggle_pending
+                .store(false, Ordering::Release);
+            let message = format!("Could not start filter panel toggle: {error}");
+            eprintln!("[overlay] {message}");
+            self.emit_toast(app, &message);
+        }
+    }
+
+    fn apply_filter_panel_open(
+        &self,
+        app: &AppHandle,
+        open: bool,
+        game: Option<GameWindow>,
+    ) -> Result<(), String> {
+        if self.filter_panel_open.load(Ordering::Relaxed) == open {
+            return Ok(());
+        }
+        let panel = app
+            .get_webview_window(FILTER_WINDOW_LABEL)
+            .ok_or_else(|| "The game filter window is unavailable.".to_string())?;
+        if open {
+            let game =
+                game.ok_or_else(|| "Could not locate the running game window.".to_string())?;
+            panel
+                .set_ignore_cursor_events(false)
+                .map_err(|error| format!("Could not enable filter panel input: {error}"))?;
+            panel
+                .set_focusable(true)
+                .map_err(|error| format!("Could not enable filter panel focus: {error}"))?;
+            place_filter_window(cached_hwnd(&self.filter_hwnd), &game)?;
+            panel
+                .show()
+                .map_err(|error| format!("Could not show the filter panel: {error}"))?;
+            self.filter_panel_open.store(true, Ordering::Relaxed);
+            let _ = app.emit_to(FILTER_WINDOW_LABEL, EVENT_FILTER_PANEL, true);
+            panel
+                .set_focus()
+                .map_err(|error| format!("Could not focus the filter panel: {error}"))?;
+        } else {
+            panel
+                .hide()
+                .map_err(|error| format!("Could not hide the filter panel: {error}"))?;
+            self.filter_panel_open.store(false, Ordering::Relaxed);
+            let _ = app.emit_to(FILTER_WINDOW_LABEL, EVENT_FILTER_PANEL, false);
+            panel
+                .set_focusable(false)
+                .map_err(|error| format!("Could not disable filter panel focus: {error}"))?;
+            panel
+                .set_ignore_cursor_events(true)
+                .map_err(|error| format!("Could not disable filter panel input: {error}"))?;
+        }
+        self.publish_status(app);
+        Ok(())
+    }
+
     fn toggle_settings_panel_async(&self, app: &AppHandle, open: bool) {
         if self
             .settings_panel_toggle_pending
@@ -528,7 +726,7 @@ impl OverlayService {
             panel
                 .set_focusable(true)
                 .map_err(|error| format!("Could not enable settings panel focus: {error}"))?;
-            place_settings_window(&panel, &game)?;
+            place_settings_window(cached_hwnd(&self.settings_hwnd), &game)?;
             panel
                 .show()
                 .map_err(|error| format!("Could not show the settings panel: {error}"))?;
@@ -557,24 +755,34 @@ impl OverlayService {
         self.shutdown.store(true, Ordering::Relaxed);
         self.unregister_current(app);
         self.settings_panel_open.store(false, Ordering::Relaxed);
+        self.filter_panel_open.store(false, Ordering::Relaxed);
+        let overlay_hwnd = cached_hwnd(&self.overlay_hwnd);
+        let settings_hwnd = cached_hwnd(&self.settings_hwnd);
+        let filter_hwnd = cached_hwnd(&self.filter_hwnd);
         if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-            hide_window(&window);
+            hide_window(&window, overlay_hwnd);
         }
         if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
-            hide_window(&window);
+            hide_window(&window, settings_hwnd);
+        }
+        if let Some(window) = app.get_webview_window(FILTER_WINDOW_LABEL) {
+            hide_window(&window, filter_hwnd);
         }
     }
 
     pub fn initialize(app: &AppHandle) {
+        let service = app.state::<OverlayService>();
         let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
             eprintln!("[overlay] overlay window is missing from the configuration");
             return;
         };
-        configure_window(&window);
-        hide_window(&window);
+        let overlay_hwnd = remember_hwnd(&service.overlay_hwnd, &window);
+        configure_window(&window, overlay_hwnd);
+        hide_window(&window, overlay_hwnd);
         if let Some(panel) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+            let panel_hwnd = remember_hwnd(&service.settings_hwnd, &panel);
             configure_settings_window(&panel);
-            hide_window(&panel);
+            hide_window(&panel, panel_hwnd);
             let app_handle = app.clone();
             panel.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -589,7 +797,25 @@ impl OverlayService {
         } else {
             eprintln!("[overlay] settings panel window is missing from the configuration");
         }
-        let service = app.state::<OverlayService>();
+        if let Some(filter) = app.get_webview_window(FILTER_WINDOW_LABEL) {
+            let filter_hwnd = remember_hwnd(&service.filter_hwnd, &filter);
+            configure_filter_window(&filter);
+            hide_window(&filter, filter_hwnd);
+            let app_handle = app.clone();
+            filter.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    if let Some(service) = app_handle.try_state::<OverlayService>() {
+                        if let Err(error) = service.set_filter_panel_open(&app_handle, false) {
+                            eprintln!("[overlay] could not close filter panel: {error}");
+                        }
+                    }
+                }
+            });
+        } else {
+            eprintln!("[overlay] filter panel window is missing from the configuration");
+        }
+        service.apply_capture_affinity(app);
         if let Err(error) = service.register_hotkeys_for(app, &service.settings()) {
             eprintln!("[overlay] {error}");
         }
@@ -656,14 +882,21 @@ impl OverlayService {
         }
 
         let panel = parse_hotkey(PANEL_HOTKEY, "Settings panel hotkey")?;
+        let filter_panel = parse_hotkey(FILTER_PANEL_HOTKEY, "Game filter hotkey")?;
         let collides_with_settings = panel.matches(main.mods, main.key)
             || layout
                 .as_ref()
                 .map(|layout| panel.matches(layout.mods, layout.key))
-                .unwrap_or(false);
+                .unwrap_or(false)
+            || filter_panel.matches(main.mods, main.key)
+            || layout
+                .as_ref()
+                .map(|layout| filter_panel.matches(layout.mods, layout.key))
+                .unwrap_or(false)
+            || panel.matches(filter_panel.mods, filter_panel.key);
         if collides_with_settings {
             eprintln!(
-                "[overlay] {PANEL_HOTKEY} is reserved for the in-game settings panel; choose a different HUD hotkey"
+                "[overlay] {PANEL_HOTKEY} / {FILTER_PANEL_HOTKEY} are reserved for the in-game panels; choose a different HUD hotkey"
             );
         } else {
             match app.global_shortcut().register(PANEL_HOTKEY) {
@@ -671,6 +904,14 @@ impl OverlayService {
                 Err(error) => {
                     eprintln!(
                         "[overlay] settings panel hotkey {PANEL_HOTKEY} could not be registered: {error}"
+                    );
+                }
+            }
+            match app.global_shortcut().register(FILTER_PANEL_HOTKEY) {
+                Ok(()) => registered.push(FILTER_PANEL_HOTKEY.to_string()),
+                Err(error) => {
+                    eprintln!(
+                        "[overlay] game filter hotkey {FILTER_PANEL_HOTKEY} could not be registered: {error}"
                     );
                 }
             }
@@ -720,7 +961,7 @@ impl OverlayService {
             .lock()
             .map(|guard| guard.is_some())
             .unwrap_or(false);
-        let visible = window_visible(&window);
+        let visible = window_visible(&window, cached_hwnd(&self.overlay_hwnd));
 
         if visible && !pending_hide {
             self.desired_visible.store(false, Ordering::Relaxed);
@@ -765,7 +1006,7 @@ impl OverlayService {
         toast: bool,
     ) {
         self.place(window, game, settings);
-        show_window(window);
+        show_window(window, cached_hwnd(&self.overlay_hwnd));
         if toast {
             emit_toast(app, "Overlay shown");
         }
@@ -778,7 +1019,7 @@ impl OverlayService {
             .map(|size| *size)
             .unwrap_or((280.0, 96.0));
         let placement = compute_placement(game, settings, content_width, content_height);
-        place_window(window, placement);
+        place_window(window, cached_hwnd(&self.overlay_hwnd), placement);
     }
 
     fn refresh(&self, app: &AppHandle) {
@@ -793,50 +1034,52 @@ impl OverlayService {
             find_window_for_tracks(&tracks)
         };
 
-        if self.settings_panel_open.load(Ordering::Relaxed) {
-            if let (Some(panel), Some(game)) =
-                (app.get_webview_window(SETTINGS_WINDOW_LABEL), game.as_ref())
-            {
-                if let Err(error) = place_settings_window(&panel, game) {
-                    eprintln!("[overlay] could not reposition settings panel: {error}");
-                }
-            }
-        }
+        // Panels are positioned once when they open (and clamped client-side
+        // afterwards), so the poller must not fight the user's drag.
+        let _ = game;
 
+        let overlay_hwnd = cached_hwnd(&self.overlay_hwnd);
         if !settings.enabled || tracks.is_empty() {
             self.desired_visible.store(false, Ordering::Relaxed);
             self.clear_hide_deadline();
-            hide_window(&window);
+            hide_window(&window, overlay_hwnd);
             return;
         }
 
+        // Decide under the lock, hide after releasing it: hiding must never
+        // call into the main thread while holding `hide_at`.
+        let now = Instant::now();
         let mut hide_pending = false;
+        let mut hide_now = false;
         if let Ok(mut guard) = self.hide_at.lock() {
             if let Some(deadline) = *guard {
-                if Instant::now() >= deadline {
+                if now >= deadline {
                     *guard = None;
-                    hide_window(&window);
+                    hide_now = true;
                 } else {
                     hide_pending = true;
                 }
             }
         }
+        if hide_now {
+            hide_window(&window, overlay_hwnd);
+        }
 
         let desired = self.desired_visible.load(Ordering::Relaxed);
         match (desired, game) {
             (true, Some(game)) => {
-                if !window_visible(&window) {
+                if !window_visible(&window, overlay_hwnd) {
                     self.show_at(app, &window, &game, &settings, false);
                 } else {
                     self.place(&window, &game, &settings);
                 }
             }
             (true, None) => {
-                hide_window(&window);
+                hide_window(&window, overlay_hwnd);
             }
             (false, _) if hide_pending => {}
             (false, _) => {
-                hide_window(&window);
+                hide_window(&window, overlay_hwnd);
             }
         }
     }
@@ -871,12 +1114,13 @@ impl OverlayService {
             .unwrap_or((280.0, 96.0));
         let visible = app
             .get_webview_window(WINDOW_LABEL)
-            .map(|window| window_visible(&window))
+            .map(|window| window_visible(&window, cached_hwnd(&self.overlay_hwnd)))
             .unwrap_or(false);
         OverlayStatus {
             settings,
             visible,
             settings_panel_open: self.settings_panel_open.load(Ordering::Relaxed),
+            filter_panel_open: self.filter_panel_open.load(Ordering::Relaxed),
             game_running,
             game_window_found: game.is_some(),
             exclusive_fullscreen: game.map(|game| game.fullscreen).unwrap_or(false),
@@ -974,6 +1218,122 @@ fn active_tracks(app: &AppHandle) -> Vec<TrackedGame> {
                 .map(|running| running.values().cloned().collect())
         })
         .unwrap_or_default()
+}
+
+/// The display rect and DPI of the running game's monitor, if a tracked game
+/// is currently running.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct GameDisplay {
+    pub rect: windows::Win32::Foundation::RECT,
+    pub monitor: isize,
+    pub hwnd: windows::Win32::Foundation::HWND,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy)]
+pub struct GameDisplay {
+    pub rect: windows::Win32::Foundation::RECT,
+    pub monitor: isize,
+    pub hwnd: isize,
+}
+
+/// True when at least one tracked game is running.
+pub fn has_active_session(app: &AppHandle) -> bool {
+    !active_tracks(app).is_empty()
+}
+
+/// The monitor rect of the running game, used by the color compositor.
+#[cfg(windows)]
+pub fn active_game_display(app: &AppHandle) -> Option<GameDisplay> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let tracks = active_tracks(app);
+    let snapshot = snapshot_processes();
+    let mut pids = HashSet::new();
+    for track in &tracks {
+        pids.extend(collect_game_pids(track, &snapshot));
+        for &pid in &track.game_pids {
+            if snapshot.contains_key(&pid) {
+                pids.insert(pid);
+            }
+        }
+    }
+    let handle = find_game_hwnd(&pids)?;
+    unsafe {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(handle, &mut rect).is_err() {
+            return None;
+        }
+        let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        Some(GameDisplay {
+            rect: info.rcMonitor,
+            monitor: monitor.0 as isize,
+            hwnd: handle,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn active_game_display(_app: &AppHandle) -> Option<GameDisplay> {
+    None
+}
+
+#[cfg(windows)]
+fn find_game_hwnd(pids: &HashSet<u32>) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+
+    struct Search {
+        pids: HashSet<u32>,
+        best: Option<(HWND, i64)>,
+    }
+
+    unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if !search.pids.contains(&pid) {
+            return BOOL(1);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(1);
+        }
+        let area = (rect.right - rect.left) as i64 * (rect.bottom - rect.top) as i64;
+        if area <= 0 {
+            return BOOL(1);
+        }
+        if search.best.map(|(_, best)| area > best).unwrap_or(true) {
+            search.best = Some((hwnd, area));
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        pids: pids.clone(),
+        best: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_window), LPARAM(&mut search as *mut _ as isize));
+    }
+    search.best.map(|(handle, _)| handle)
 }
 
 fn find_active_window(app: &AppHandle) -> Option<GameWindow> {
@@ -1190,15 +1550,37 @@ fn compute_placement(
 }
 
 #[cfg(windows)]
-fn raw_hwnd(window: &WebviewWindow) -> Option<windows::Win32::Foundation::HWND> {
-    window
-        .hwnd()
-        .ok()
-        .map(|handle| windows::Win32::Foundation::HWND(handle.0))
+fn raw_hwnd(hwnd: Option<isize>) -> Option<windows::Win32::Foundation::HWND> {
+    hwnd.filter(|value| *value != 0)
+        .map(|value| windows::Win32::Foundation::HWND(value as *mut core::ffi::c_void))
+}
+
+/// Caches the window's raw HWND so background threads never need to call the
+/// (main-thread-blocking) Tauri `hwnd()` getter.
+fn remember_hwnd(slot: &AtomicIsize, window: &WebviewWindow) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        if let Ok(handle) = window.hwnd() {
+            let value = handle.0 as isize;
+            slot.store(value, Ordering::Release);
+            return (value != 0).then_some(value);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (slot, window);
+        None
+    }
+}
+
+fn cached_hwnd(slot: &AtomicIsize) -> Option<isize> {
+    let value = slot.load(Ordering::Acquire);
+    (value != 0).then_some(value)
 }
 
 #[cfg(windows)]
-fn configure_window(window: &WebviewWindow) {
+fn configure_window(window: &WebviewWindow, hwnd: Option<isize>) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
@@ -1206,7 +1588,7 @@ fn configure_window(window: &WebviewWindow) {
 
     let _ = window.set_ignore_cursor_events(true);
     let _ = window.set_focusable(false);
-    if let Some(handle) = raw_hwnd(window) {
+    if let Some(handle) = raw_hwnd(hwnd) {
         unsafe {
             let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
             let extra =
@@ -1226,14 +1608,66 @@ fn configure_settings_window(window: &WebviewWindow) {
     }
 }
 
-fn place_settings_window(window: &WebviewWindow, game: &GameWindow) -> Result<(), String> {
+fn configure_filter_window(window: &WebviewWindow) {
+    if let Err(error) = window.set_ignore_cursor_events(true) {
+        eprintln!("[overlay] could not initialize filter panel input: {error}");
+    }
+    if let Err(error) = window.set_focusable(false) {
+        eprintln!("[overlay] could not initialize filter panel focus: {error}");
+    }
+}
+
+fn place_filter_window(hwnd: Option<isize>, game: &GameWindow) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
         };
 
-        let handle = raw_hwnd(window)
+        let handle = raw_hwnd(hwnd)
+            .ok_or_else(|| "Could not access the filter panel window handle.".to_string())?;
+        let scale = game.dpi as f64 / 96.0;
+        let margin = (20.0 * scale).round() as i32;
+        let work_width = game.work.right - game.work.left;
+        let work_height = game.work.bottom - game.work.top;
+        let width = ((FILTER_PANEL_WIDTH * scale).round() as i32).min(work_width - margin * 2);
+        let height = ((FILTER_PANEL_HEIGHT * scale).round() as i32).min(work_height - margin * 2);
+        if width <= 0 || height <= 0 {
+            return Err("The game display is too small for the filter panel.".into());
+        }
+        // Bottom-left of the work area: clear of the top-left HUD and of the
+        // Quick settings panel, which anchors to the top-right.
+        let x = game.work.left + margin;
+        let y = game.work.bottom - height - margin;
+        unsafe {
+            SetWindowPos(
+                handle,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        }
+        .map_err(|error| format!("Could not position filter panel: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, game);
+        Ok(())
+    }
+}
+
+fn place_settings_window(hwnd: Option<isize>, game: &GameWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        };
+
+        let handle = raw_hwnd(hwnd)
             .ok_or_else(|| "Could not access the settings panel window handle.".to_string())?;
         let scale = game.dpi as f64 / 96.0;
         let margin = (20.0 * scale).round() as i32;
@@ -1262,21 +1696,21 @@ fn place_settings_window(window: &WebviewWindow, game: &GameWindow) -> Result<()
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, game);
+        let _ = (hwnd, game);
         Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn configure_window(window: &WebviewWindow) {
+fn configure_window(window: &WebviewWindow, _hwnd: Option<isize>) {
     let _ = window.set_ignore_cursor_events(true);
     let _ = window.set_focusable(false);
 }
 
 #[cfg(windows)]
-fn show_window(window: &WebviewWindow) {
+fn show_window(window: &WebviewWindow, hwnd: Option<isize>) {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
-    if let Some(handle) = raw_hwnd(window) {
+    if let Some(handle) = raw_hwnd(hwnd) {
         unsafe {
             let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
         }
@@ -1286,14 +1720,14 @@ fn show_window(window: &WebviewWindow) {
 }
 
 #[cfg(not(windows))]
-fn show_window(window: &WebviewWindow) {
+fn show_window(window: &WebviewWindow, _hwnd: Option<isize>) {
     let _ = window.show();
 }
 
 #[cfg(windows)]
-fn hide_window(window: &WebviewWindow) {
+fn hide_window(window: &WebviewWindow, hwnd: Option<isize>) {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    if let Some(handle) = raw_hwnd(window) {
+    if let Some(handle) = raw_hwnd(hwnd) {
         unsafe {
             let _ = ShowWindow(handle, SW_HIDE);
         }
@@ -1303,14 +1737,14 @@ fn hide_window(window: &WebviewWindow) {
 }
 
 #[cfg(not(windows))]
-fn hide_window(window: &WebviewWindow) {
+fn hide_window(window: &WebviewWindow, _hwnd: Option<isize>) {
     let _ = window.hide();
 }
 
 #[cfg(windows)]
-fn window_visible(window: &WebviewWindow) -> bool {
+fn window_visible(window: &WebviewWindow, hwnd: Option<isize>) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    if let Some(handle) = raw_hwnd(window) {
+    if let Some(handle) = raw_hwnd(hwnd) {
         unsafe { IsWindowVisible(handle).as_bool() }
     } else {
         window.is_visible().unwrap_or(false)
@@ -1318,17 +1752,18 @@ fn window_visible(window: &WebviewWindow) -> bool {
 }
 
 #[cfg(not(windows))]
-fn window_visible(window: &WebviewWindow) -> bool {
+fn window_visible(window: &WebviewWindow, _hwnd: Option<isize>) -> bool {
     window.is_visible().unwrap_or(false)
 }
 
 #[cfg(windows)]
-fn place_window(window: &WebviewWindow, placement: Placement) {
+fn place_window(window: &WebviewWindow, hwnd: Option<isize>, placement: Placement) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
     };
-    let Some(handle) = raw_hwnd(window) else {
+    let _ = window;
+    let Some(handle) = raw_hwnd(hwnd) else {
         return;
     };
     unsafe {
@@ -1354,43 +1789,53 @@ fn place_window(window: &WebviewWindow, placement: Placement) {
 }
 
 #[cfg(not(windows))]
-fn place_window(window: &WebviewWindow, _placement: Placement) {
+fn place_window(window: &WebviewWindow, _hwnd: Option<isize>, _placement: Placement) {
     let _ = window;
 }
 
 #[tauri::command]
-pub fn get_overlay_status(
-    app: AppHandle,
-    service: State<'_, OverlayService>,
-) -> Result<OverlayStatus, String> {
-    Ok(service.get_status(&app))
+pub fn get_overlay_status(app: AppHandle) -> Result<OverlayStatus, String> {
+    if let Some(service) = app.try_state::<OverlayService>() {
+        Ok(service.get_status(&app))
+    } else {
+        Err("Overlay service not initialized".to_string())
+    }
 }
 
 #[tauri::command]
 pub fn set_overlay_settings(
     app: AppHandle,
-    service: State<'_, OverlayService>,
     settings: OverlaySettings,
 ) -> Result<OverlayStatus, String> {
-    service.apply_settings(&app, settings)
+    if let Some(service) = app.try_state::<OverlayService>() {
+        service.apply_settings(&app, settings)
+    } else {
+        Err("Overlay service not initialized".to_string())
+    }
 }
 
 #[tauri::command]
 pub fn overlay_set_content_size(
     app: AppHandle,
-    service: State<'_, OverlayService>,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    service.set_content_size(&app, width, height);
-    Ok(())
+    if let Some(service) = app.try_state::<OverlayService>() {
+        service.set_content_size(&app, width, height);
+        Ok(())
+    } else {
+        Err("Overlay service not initialized".to_string())
+    }
 }
 
 #[tauri::command]
 pub fn set_overlay_settings_panel_open(
     app: AppHandle,
-    service: State<'_, OverlayService>,
     open: bool,
 ) -> Result<(), String> {
-    service.set_settings_panel_open(&app, open)
+    if let Some(service) = app.try_state::<OverlayService>() {
+        service.set_settings_panel_open(&app, open)
+    } else {
+        Err("Overlay service not initialized".to_string())
+    }
 }

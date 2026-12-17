@@ -434,7 +434,18 @@ fn run_sampling_loop(
                 }
             }
 
-            let tree_pids = collect_game_pids_with_extra(&track, &snap, &extra_pids);
+            let mut tree_pids = collect_game_pids_with_extra(&track, &snap, &extra_pids);
+            if track
+                .watch_process
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                // A watched game is tracked by its real process tree only; the
+                // launcher root and its helpers must not be chosen as the game.
+                tree_pids = crate::commands::launch::watch_alive(&track, &snap)
+                    .map(|pid| process_tree_pids(pid, &snap))
+                    .unwrap_or_default();
+            }
             // Keep extras only while alive; their presence in the tree is the
             // authority once the game process is found.
             extra_pids.retain(|pid| tree_pids.contains(pid));

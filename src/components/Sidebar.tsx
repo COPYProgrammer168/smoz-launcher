@@ -2,10 +2,24 @@
 import { NavLink } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { BarChart3, Briefcase, Clapperboard, Cpu, Film, Library, Mic2, Power, Settings } from "lucide-react";
+import {
+  BarChart3,
+  Briefcase,
+  Clapperboard,
+  Cpu,
+  Film,
+  Library,
+  Mic2,
+  Power,
+  Settings,
+  ShieldCheck,
+  Zap,
+} from "lucide-react";
 import { cn } from "../lib/cn";
 import { isDesktop } from "../lib/window";
 import { version as fallbackVersion } from "../../package.json";
+import BoostModal from "./BoostModal";
+import VirusScanModal from "./VirusScanModal";
 
 const links = [
   { to: "/library", label: "Library", icon: Library },
@@ -20,6 +34,7 @@ const links = [
 
 export default function Sidebar({ entering = false }: { entering?: boolean }) {
   const [version, setVersion] = useState(fallbackVersion);
+  const [dialog, setDialog] = useState<"virus" | "boost" | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -67,6 +82,31 @@ export default function Sidebar({ entering = false }: { entering?: boolean }) {
         ))}
       </div>
 
+      <div className="shrink-0 space-y-1.5 px-3 pb-2">
+        <button
+          type="button"
+          aria-label="Virus Scan"
+          title="Scan for malware"
+          disabled={!isDesktop}
+          onClick={() => setDialog("virus")}
+          className="flex h-8 w-full items-center gap-2 rounded border border-[color:var(--border-gold)] bg-white/[0.02] px-2.5 font-hud text-[10px] uppercase tracking-[0.14em] text-[color:var(--accent-soft)]/85 transition hover:border-[color:var(--accent-soft)]/50 hover:bg-[color:var(--accent-soft)]/10 hover:text-[color:var(--accent-soft)] hover:shadow-[0_0_16px_rgba(255,212,121,0.22)] disabled:cursor-not-allowed disabled:opacity-30"
+        >
+          <ShieldCheck size={14} strokeWidth={1.8} />
+          Virus Scan
+        </button>
+        <button
+          type="button"
+          aria-label="Boost"
+          title="Free up memory and disk space"
+          disabled={!isDesktop}
+          onClick={() => setDialog("boost")}
+          className="flex h-8 w-full items-center gap-2 rounded border border-[color:var(--border-gold)] bg-white/[0.02] px-2.5 font-hud text-[10px] uppercase tracking-[0.14em] text-[color:var(--accent-soft)]/85 transition hover:border-[color:var(--accent-soft)]/50 hover:bg-[color:var(--accent-soft)]/10 hover:text-[color:var(--accent-soft)] hover:shadow-[0_0_16px_rgba(255,212,121,0.22)] disabled:cursor-not-allowed disabled:opacity-30"
+        >
+          <Zap size={14} strokeWidth={1.8} />
+          Boost
+        </button>
+      </div>
+
       <div className="flex shrink-0 items-center justify-between px-5 pb-4 pt-1">
         <p
           className="sidebar-item font-hud text-[12px] uppercase tracking-[0.24em] text-hud-muted/60"
@@ -84,12 +124,15 @@ export default function Sidebar({ entering = false }: { entering?: boolean }) {
               console.error("Failed to end launcher:", error);
             });
           }}
-          className="flex h-7 items-center gap-1.5 rounded border border-red-500/30 px-2 font-hud text-[10px] uppercase tracking-[0.12em] text-red-400/80 transition-colors hover:border-red-400/60 hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-30"
+          className="flex h-7 items-center gap-1.5 rounded border border-red-500/30 px-2 font-hud text-[10px] uppercase tracking-[0.12em] text-red-400/80 transition hover:border-red-400/60 hover:bg-red-500/15 hover:text-red-300 hover:shadow-[0_0_14px_rgba(229,56,79,0.28)] disabled:cursor-not-allowed disabled:opacity-30"
         >
           <Power size={14} strokeWidth={1.8} />
           END
         </button>
       </div>
+
+      {dialog === "virus" && <VirusScanModal onClose={() => setDialog(null)} />}
+      {dialog === "boost" && <BoostModal onClose={() => setDialog(null)} />}
     </nav>
   );
 }

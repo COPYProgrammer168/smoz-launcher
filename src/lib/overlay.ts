@@ -27,6 +27,7 @@ export interface OverlaySettings {
   backgroundOpacity: number;
   alwaysAnimate: boolean;
   lowImpact: boolean;
+  hideLauncherOnGame?: boolean;
   scale: number;
   scaleBox?: boolean;
   settingsVersion?: number;

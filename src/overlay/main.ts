@@ -1,8 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import "@fontsource/rajdhani/latin-500.css";
-import "@fontsource/rajdhani/latin-600.css";
-import "@fontsource/orbitron/latin-600.css";
+import "../shared/theme";
 import "./overlay.css";
 import {
   clipOutsideFrame,
@@ -52,6 +50,8 @@ const FX_MARGIN = 36;
 const CORNER_RADIUS = 12;
 const FRAME_MS = 50; // 20 fps
 const FADE_STEP = 0.16;
+/** Minimum spacing between HUD metric renders (1 Hz). */
+const HUD_RENDER_MS = 1000;
 
 const stage = document.getElementById("overlay-stage");
 const canvas = document.getElementById("fx-canvas") as HTMLCanvasElement | null;
@@ -86,11 +86,16 @@ let visual: Required<OverlayVisualSettings> = {
 let overlayVisible = false;
 let gameRunning = false;
 let lastMetricsAt = 0;
+let lastRenderAt = 0;
 let reducedMotion = reducedMotionQuery.matches;
 let frameTime = 0;
 
 let recordingStartedAt: number | null = null;
 let recTimer: number | undefined;
+/** True while a recording or the replay buffer is running. */
+let recordingActive = false;
+/** True while the instant-replay buffer is running. */
+let clipBufferActive = false;
 
 function updateRecTime() {
   if (!recTime || recordingStartedAt === null) return;
@@ -106,6 +111,8 @@ function updateRecTime() {
 
 function setRecording(active: boolean, startedAt?: string | null) {
   if (!recBadge) return;
+  const changed = recordingActive !== active;
+  recordingActive = active;
   if (active) {
     const parsed = startedAt ? new Date(startedAt).getTime() : NaN;
     recordingStartedAt = Number.isNaN(parsed) ? Date.now() : parsed;
@@ -122,46 +129,71 @@ function setRecording(active: boolean, startedAt?: string | null) {
       recTimer = undefined;
     }
   }
+  // Frame effects are expensive while the encoder is also using the GPU.
+  if (changed) updateAnimationState();
 }
 
 let bolts: ThunderBolt[] = [];
 let nextSpawnAt = 0;
 let loopTimer: number | undefined;
 
+let lastMetricText = { fps: "", cpu: "", gpu: "", mode: "" };
+let lastIdle = false;
+
 function setMetric(
   element: HTMLElement | null,
   value: number | null | undefined,
   unit: string,
   reason?: string | null,
-) {
-  if (!element) return;
-  if (typeof value === "number" && Number.isFinite(value)) {
-    element.textContent = `${Math.round(value)}${unit}`;
-    element.title = reason ?? "";
-    return;
+): string {
+  if (!element) return "";
+  const text =
+    typeof value === "number" && Number.isFinite(value)
+      ? `${Math.round(value)}${unit}`
+      : "N/A";
+  // Only write when the rendered text changes: every text mutation forces a
+  // WebView2 layout/paint of the HUD window, which costs frames in game.
+  if (element.textContent !== text) {
+    element.textContent = text;
   }
-  element.textContent = "N/A";
-  element.title = reason ?? "Metric unavailable";
+  const title = reason ?? (text === "N/A" ? "Metric unavailable" : "");
+  if (element.title !== title) {
+    element.title = title;
+  }
+  return text;
 }
 
 function render(metrics: Metrics | null) {
   if (!root) return;
   if (!metrics) {
-    root.classList.add("is-idle");
-    if (modeValue) modeValue.textContent = "STANDBY";
-    setMetric(fpsValue, null, "");
-    setMetric(cpuValue, null, "");
-    setMetric(gpuValue, null, "");
+    if (!lastIdle) {
+      root.classList.add("is-idle");
+      lastIdle = true;
+    }
+    const mode = "STANDBY";
+    if (modeValue && lastMetricText.mode !== mode) {
+      modeValue.textContent = mode;
+      lastMetricText.mode = mode;
+    }
+    lastMetricText.fps = setMetric(fpsValue, null, "");
+    lastMetricText.cpu = setMetric(cpuValue, null, "");
+    lastMetricText.gpu = setMetric(gpuValue, null, "");
     return;
   }
   lastMetricsAt = Date.now();
-  root.classList.remove("is-idle");
-  if (modeValue) modeValue.textContent = "LIVE";
+  if (lastIdle) {
+    root.classList.remove("is-idle");
+    lastIdle = false;
+  }
+  if (modeValue && lastMetricText.mode !== "LIVE") {
+    modeValue.textContent = "LIVE";
+    lastMetricText.mode = "LIVE";
+  }
   const fpsReason =
     metrics.fpsStatusMessage ??
     (metrics.fpsStatus === "ok" ? "Frames per second" : "FPS capture unavailable");
-  setMetric(fpsValue, metrics.fpsCurrent, "", fpsReason);
-  setMetric(
+  lastMetricText.fps = setMetric(fpsValue, metrics.fpsCurrent, "", fpsReason);
+  lastMetricText.cpu = setMetric(
     cpuValue,
     metrics.cpuTotalPercent,
     "%",
@@ -169,7 +201,7 @@ function render(metrics: Metrics | null) {
       ? "CPU total needs two samples"
       : "Total system CPU usage",
   );
-  setMetric(
+  lastMetricText.gpu = setMetric(
     gpuValue,
     metrics.gpuUtilPercent ?? metrics.gpuGameUtilPercent,
     "%",
@@ -206,7 +238,10 @@ function flashClipFrame() {
 
 function setClipBuffer(active: boolean) {
   if (!clipBadge) return;
+  const changed = clipBufferActive !== active;
+  clipBufferActive = active;
   clipBadge.hidden = !active;
+  if (changed) updateAnimationState();
 }
 
 /**
@@ -281,6 +316,8 @@ function applyVisual(next: OverlayVisualSettings | undefined) {
       String(visual.backgroundOpacity / 100),
     );
     root.classList.toggle("is-transparent", visual.backgroundOpacity <= 0);
+    // Low-impact mode drops the expensive blur and glow, not just animation.
+    root.classList.toggle("is-low-impact", visual.lowImpact);
     // Box scale drives --s for the WHOLE HUD (frame, padding, gaps, dividers,
     // borders, radius, FX margin). Text-only mode keeps --s at 1 for the box
     // and the HUD auto-fits the (larger) text.
@@ -311,6 +348,9 @@ function shouldAnimate() {
   return (
     overlayVisible &&
     (gameRunning || metricsFresh()) &&
+    // Recording / replay capture already uses the GPU; never add canvas work.
+    !recordingActive &&
+    !clipBufferActive &&
     !visual.lowImpact &&
     document.visibilityState === "visible" &&
     visual.thunderStyle !== "off" &&
@@ -322,6 +362,8 @@ function shouldShowStaticGlow() {
   return (
     overlayVisible &&
     (gameRunning || metricsFresh()) &&
+    !recordingActive &&
+    !clipBufferActive &&
     !visual.lowImpact &&
     document.visibilityState === "visible" &&
     visual.thunderStyle !== "off" &&
@@ -611,6 +653,11 @@ async function start() {
 
   try {
     await listen<Metrics>("performance-metrics", (event) => {
+      // The backend samples at 250 ms; the HUD only needs 1 Hz. Rendering on
+      // every sample forced 4 WebView2 layouts per second during play.
+      const now = performance.now();
+      if (now - lastRenderAt < HUD_RENDER_MS) return;
+      lastRenderAt = now;
       render(event.payload);
       updateAnimationState();
     });

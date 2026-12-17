@@ -3,6 +3,7 @@ pub mod clips;
 mod commands;
 mod db;
 mod discord_rpc;
+pub mod game_filter;
 pub mod metrics;
 pub mod overlay;
 pub mod recording;
@@ -89,8 +90,11 @@ pub fn run() {
             }
             let overlay_settings = overlay::OverlayService::load_settings(app.handle());
             app.manage(overlay::OverlayService::new(overlay_settings));
+            let filter_settings = game_filter::GameFilterService::load_settings(app.handle());
+            app.manage(game_filter::GameFilterService::new(filter_settings));
             commands::launch::start_monitor(app.handle().clone());
             overlay::OverlayService::initialize(app.handle());
+            game_filter::GameFilterService::initialize(app.handle());
 
             if let Some(main_window) = app.get_webview_window("main") {
                 let window = main_window.clone();
@@ -183,6 +187,8 @@ pub fn run() {
             commands::recording::start_recording,
             commands::recording::stop_recording,
             commands::recording::get_recording_status,
+            commands::recording::get_recording_health,
+            commands::recording::list_capture_windows,
             commands::recordings::list_recordings,
             commands::recordings::delete_recording,
             commands::recordings::open_recording,
@@ -210,6 +216,15 @@ pub fn run() {
             overlay::set_overlay_settings,
             overlay::overlay_set_content_size,
             overlay::set_overlay_settings_panel_open,
+            game_filter::get_filter_state,
+            game_filter::set_filter_settings,
+            game_filter::reset_filter_settings,
+            game_filter::set_filter_panel_open,
+            commands::boost::get_scan_state,
+            commands::boost::run_virus_scan,
+            commands::boost::get_boost_state,
+            commands::boost::run_system_boost,
+            commands::launch::hide_launcher_window,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SMOZ Launcher")
@@ -228,6 +243,9 @@ pub fn run() {
                 }
                 if let Some(overlay) = app_handle.try_state::<overlay::OverlayService>() {
                     overlay.shutdown(app_handle);
+                }
+                if let Some(filter) = app_handle.try_state::<game_filter::GameFilterService>() {
+                    filter.shutdown();
                 }
                 if let Some(metrics) = app_handle.try_state::<metrics::MetricsService>() {
                     metrics.shutdown();

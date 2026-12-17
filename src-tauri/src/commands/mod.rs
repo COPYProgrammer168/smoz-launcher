@@ -1,5 +1,6 @@
 pub mod apps;
 pub mod artwork;
+pub mod boost;
 pub mod audio;
 pub mod collections;
 pub mod discord;

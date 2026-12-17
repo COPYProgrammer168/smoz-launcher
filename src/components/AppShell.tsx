@@ -5,11 +5,15 @@ import SpaceBackground from "./SpaceBackground";
 import Titlebar from "./Titlebar";
 import UpdateBanner from "./UpdateBanner";
 import OverlayCompatibilityHint from "./OverlayCompatibilityHint";
+import { useSuspendedChrome } from "../lib/useSuspendedChrome";
 import type { ChromePhase } from "../lib/chrome";
 
 export default function AppShell({ chrome }: { chrome: ChromePhase }) {
   const { pathname } = useLocation();
   const mainRef = useRef<HTMLElement>(null);
+  // Stops the background animations and polling while the launcher is hidden,
+  // minimized, or left unfocused during a game session.
+  useSuspendedChrome();
 
   useEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;

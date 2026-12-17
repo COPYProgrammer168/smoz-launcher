@@ -120,13 +120,17 @@ export function PlayingProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!state.isPlaying) return;
-    const timer = setInterval(() => {
+    // The elapsed clock is cosmetic; do not wake the CPU for it while the
+    // launcher is hidden or minimized during play.
+    const tick = () => {
+      if (document.documentElement.classList.contains("is-suspended")) return;
       setState((previous) =>
         previous.isPlaying
           ? { ...previous, elapsedSeconds: previous.elapsedSeconds + 1 }
           : previous,
       );
-    }, 1000);
+    };
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [state.isPlaying]);
 

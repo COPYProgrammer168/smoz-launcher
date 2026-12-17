@@ -8,10 +8,10 @@
 //! * [`AudioTarget::Device`] – classic endpoint loopback of the default render device,
 //!   used for full-screen recordings.
 //!
-//! Both paths request a fixed 48 kHz / stereo / 32-bit IEEE-float stream. Shared mode
-//! plus `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` lets the audio engine convert whatever the
-//! device mix format is, including the virtual process-loopback device (whose
-//! `GetMixFormat` is not usable).
+//! The device path requests a fixed 48 kHz / stereo / 32-bit IEEE-float stream and
+//! relies on `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`. The process-loopback virtual device
+//! rejects `WAVEFORMATEXTENSIBLE` and auto-conversion, so it gets an explicit plain
+//! `WAVEFORMATEX` (44.1 kHz / stereo / 32-bit IEEE float) in event-driven mode.
 //!
 //! Samples are written to a WAV file by a dedicated thread. `start` blocks until the
 //! stream is actually running (or fails), so the recorder can report `audio: true`
@@ -60,6 +60,19 @@ impl WaveFormat {
         }
     }
 
+    /// Process-loopback virtual devices reject `WAVEFORMATEXTENSIBLE`; they
+    /// expect a plain `WAVEFORMATEX` describing the stream explicitly.
+    fn process_loopback() -> Self {
+        Self {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 32,
+            block_align: 8,
+            cb_size: 0,
+            format_tag: WAVE_FORMAT_IEEE_FLOAT,
+        }
+    }
+
     /// Mirrors a `WAVEFORMATEX` returned by `GetMixFormat` (microphones use
     /// whatever the endpoint reports; forcing a format is not reliable there).
     #[cfg(windows)]
@@ -79,12 +92,22 @@ impl WaveFormat {
     }
 }
 
+const WAVE_FORMAT_PCM: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-const WAV_HEADER_BYTES: u32 = 68;
-const WAV_DATA_OFFSET: u64 = 64;
 const WAV_RIFF_SIZE_OFFSET: u64 = 4;
 const ACTIVATION_TIMEOUT_MS: u32 = 5_000;
 const WAV_HEADER_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
+#[cfg(windows)]
+struct OwnedEvent(HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
 
 /// Handle to an active audio capture session.
 pub struct AudioCapture {
@@ -204,28 +227,66 @@ fn windows_capture(
             return capture_microphone(path, stop, ready);
         }
 
+        let process_loopback = matches!(target, AudioTarget::Process(_));
         let client = activate_client(target)?;
-        let format = WaveFormat::capture();
+        let format = if process_loopback {
+            WaveFormat::process_loopback()
+        } else {
+            WaveFormat::capture()
+        };
 
         let extended = wave_format_ex(&format);
         // `WAVEFORMATEXTENSIBLE` is packed; copy the embedded `WAVEFORMATEX`
         // into a local before taking a reference to it.
-        let wave_format = extended.Format;
-        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let wave_format = if process_loopback {
+            WAVEFORMATEX {
+                wFormatTag: format.format_tag,
+                nChannels: format.channels,
+                nSamplesPerSec: format.sample_rate,
+                nAvgBytesPerSec: format.average_bytes_per_second(),
+                nBlockAlign: format.block_align,
+                wBitsPerSample: format.bits_per_sample,
+                cbSize: format.cb_size,
+            }
+        } else {
+            extended.Format
+        };
+        // The process-loopback virtual device does not support
+        // `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`; it needs an explicit format and
+        // event-driven mode. Device loopback can still autoconvert to 48 kHz.
+        let flags = if process_loopback {
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        } else {
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+        };
+        let buffer_duration = if process_loopback { 0 } else { 10_000_000 };
 
         unsafe {
             client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     flags,
-                    10_000_000, // 1 second buffer, in 100ns units
+                    buffer_duration,
                     0,
                     &wave_format,
                     None,
                 )
                 .map_err(|error| format!("Could not initialize the audio stream: {error}"))?;
+        }
+
+        let event = if process_loopback {
+            Some(OwnedEvent(
+                unsafe { CreateEventW(None, false, false, None) }
+                    .map_err(|error| format!("Could not create the audio event: {error}"))?,
+            ))
+        } else {
+            None
+        };
+        if let Some(event) = &event {
+            unsafe { client.SetEventHandle(event.0) }
+                .map_err(|error| format!("Could not set the audio event handle: {error}"))?;
         }
 
         let capture: IAudioCaptureClient = unsafe { client.GetService() }
@@ -516,9 +577,27 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
 // WAV writing
 // ---------------------------------------------------------------------------
 
+fn wav_fmt_chunk_bytes(format: &WaveFormat) -> u32 {
+    match format.format_tag {
+        WAVE_FORMAT_EXTENSIBLE => 40,
+        WAVE_FORMAT_PCM => 16,
+        _ => 18,
+    }
+}
+
+fn wav_header_bytes(format: &WaveFormat) -> u32 {
+    28 + wav_fmt_chunk_bytes(format)
+}
+
+fn wav_data_offset(format: &WaveFormat) -> u64 {
+    u64::from(wav_header_bytes(format)) - 4
+}
+
 struct WavWriter {
     file: File,
     data_bytes: u64,
+    header_bytes: u32,
+    data_offset: u64,
     last_header_update: Instant,
 }
 
@@ -530,6 +609,8 @@ impl WavWriter {
         Ok(Self {
             file,
             data_bytes: 0,
+            header_bytes: wav_header_bytes(format),
+            data_offset: wav_data_offset(format),
             last_header_update: Instant::now(),
         })
     }
@@ -563,12 +644,15 @@ impl WavWriter {
 
     fn update_header(&mut self) -> Result<(), String> {
         let data_size = self.data_bytes.min(u32::MAX as u64) as u32;
-        let riff_size = WAV_HEADER_BYTES.saturating_sub(8).saturating_add(data_size);
+        let riff_size = self
+            .header_bytes
+            .saturating_sub(8)
+            .saturating_add(data_size);
 
         self.file
             .seek(SeekFrom::Start(WAV_RIFF_SIZE_OFFSET))
             .and_then(|_| self.file.write_all(&riff_size.to_le_bytes()))
-            .and_then(|_| self.file.seek(SeekFrom::Start(WAV_DATA_OFFSET)))
+            .and_then(|_| self.file.seek(SeekFrom::Start(self.data_offset)))
             .and_then(|_| self.file.write_all(&data_size.to_le_bytes()))
             .and_then(|_| self.file.seek(SeekFrom::End(0)).map(|_| ()))
             .and_then(|_| self.file.flush())
@@ -577,23 +661,28 @@ impl WavWriter {
 }
 
 fn write_wav_header(file: &mut File, format: &WaveFormat, data_size: u32) -> Result<(), String> {
-    let mut header = Vec::with_capacity(WAV_HEADER_BYTES as usize);
+    let fmt_bytes = wav_fmt_chunk_bytes(format);
+    let header_bytes = wav_header_bytes(format);
+    let mut header = Vec::with_capacity(header_bytes as usize);
     header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&(WAV_HEADER_BYTES - 8 + data_size).to_le_bytes());
+    header.extend_from_slice(&(header_bytes - 8 + data_size).to_le_bytes());
     header.extend_from_slice(b"WAVE");
     header.extend_from_slice(b"fmt ");
-    header.extend_from_slice(&40u32.to_le_bytes()); // 18 + 22 bytes of WAVEFORMATEXTENSIBLE
+    header.extend_from_slice(&fmt_bytes.to_le_bytes());
     header.extend_from_slice(&format.format_tag.to_le_bytes());
     header.extend_from_slice(&format.channels.to_le_bytes());
     header.extend_from_slice(&format.sample_rate.to_le_bytes());
     header.extend_from_slice(&format.average_bytes_per_second().to_le_bytes());
     header.extend_from_slice(&format.block_align.to_le_bytes());
     header.extend_from_slice(&format.bits_per_sample.to_le_bytes());
-    header.extend_from_slice(&format.cb_size.to_le_bytes());
-    // WAVEFORMATEXTENSIBLE extension.
-    header.extend_from_slice(&format.bits_per_sample.to_le_bytes()); // wValidBitsPerSample
-    header.extend_from_slice(&0x0000_0003u32.to_le_bytes()); // SPEAKER_FRONT_LEFT | RIGHT
-    header.extend_from_slice(&FLOAT_SUBFORMAT_BYTES);
+    if format.format_tag != WAVE_FORMAT_PCM {
+        header.extend_from_slice(&format.cb_size.to_le_bytes());
+    }
+    if format.format_tag == WAVE_FORMAT_EXTENSIBLE {
+        header.extend_from_slice(&format.bits_per_sample.to_le_bytes()); // wValidBitsPerSample
+        header.extend_from_slice(&0x0000_0003u32.to_le_bytes()); // SPEAKER_FRONT_LEFT | RIGHT
+        header.extend_from_slice(&FLOAT_SUBFORMAT_BYTES);
+    }
     header.extend_from_slice(b"data");
     header.extend_from_slice(&data_size.to_le_bytes());
 
@@ -625,23 +714,25 @@ fn wave_format_ex(format: &WaveFormat) -> WAVEFORMATEXTENSIBLE {
 #[cfg(windows)]
 use windows::core::Interface;
 #[cfg(windows)]
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
     eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::CoTaskMemFree;
 #[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT_0_0_0;
+#[cfg(windows)]
+use windows::Win32::System::Threading::CreateEventW;
 
 #[cfg(test)]
 mod tests {
@@ -700,6 +791,47 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[64..68].try_into().unwrap()), 32);
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 60 + 32);
         assert_eq!(bytes.len(), 68 + 32);
+    }
+
+    #[test]
+    fn writes_process_loopback_waveformatex_header() {
+        let dir = std::env::temp_dir().join("smoz-audio-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("process-header.wav");
+        let format = WaveFormat::process_loopback();
+
+        {
+            let mut writer = WavWriter::create(&path, &format).unwrap();
+            writer.write_samples(&[0u8; 32]).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 38 + 32);
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 18);
+        assert_eq!(
+            u16::from_le_bytes(bytes[20..22].try_into().unwrap()),
+            WAVE_FORMAT_IEEE_FLOAT
+        );
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            44_100
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            352_800
+        );
+        assert_eq!(u16::from_le_bytes(bytes[32..34].try_into().unwrap()), 8);
+        assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 32);
+        assert_eq!(u16::from_le_bytes(bytes[36..38].try_into().unwrap()), 0);
+        assert_eq!(&bytes[38..42], b"data");
+        assert_eq!(u32::from_le_bytes(bytes[42..46].try_into().unwrap()), 32);
+        assert_eq!(bytes.len(), 46 + 32);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

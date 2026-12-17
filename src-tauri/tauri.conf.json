@@ -20,6 +20,7 @@
         "minHeight": 640,
         "center": true,
         "decorations": false,
+        "backgroundColor": "#07080f",
         "minimizable": true,
         "maximizable": true,
         "fullscreen": false
@@ -55,6 +56,23 @@
         "focusable": false,
         "width": 380,
         "height": 720,
+        "x": 24,
+        "y": 24
+      },
+      {
+        "label": "filter",
+        "title": "SMOZ Game Filter",
+        "url": "filter.html",
+        "visible": false,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focusable": false,
+        "width": 420,
+        "height": 660,
         "x": 24,
         "y": 24
       }

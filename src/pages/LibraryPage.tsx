@@ -40,7 +40,7 @@ export default function LibraryPage() {
   const unlistenRef = useRef<(() => void) | null>(null);
   const guardTimers = useRef<number[]>([]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (attempt = 0): Promise<void> => {
     try {
       const list = await db.listGames();
       setGames(list);
@@ -65,8 +65,13 @@ export default function LibraryPage() {
         ),
       );
     } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      if (attempt < 8 && text.includes("state not managed")) {
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+        return refresh(attempt + 1);
+      }
       setMessage({
-        text: error instanceof Error ? error.message : String(error),
+        text,
         ok: false,
       });
     }
@@ -119,6 +124,9 @@ export default function LibraryPage() {
     launchingRef.current.add(game.id);
     setMessage(null);
     const handle = playLaunchEffect({ game });
+    const playStartedAt = performance.now();
+    const launchHoldMs = 4200;
+    const fxSettleMs = FX.playingMs + FX.fadeMs + 100;
 
     let finished = false;
     let safety = 0;
@@ -126,15 +134,31 @@ export default function LibraryPage() {
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
+    const hideLauncherWhenPlaying = async () => {
+      try {
+        const active = await db.activeSessions();
+        if (active.includes(game.id)) await invoke("hide_launcher_window");
+      } catch (error) {
+        console.error("[launch] failed to hide launcher", error);
+      }
+    };
     const markStarted = () => {
       if (finished) return;
       finished = true;
       window.clearTimeout(safety);
-      handle.started();
+      const hold = Math.max(0, launchHoldMs - (performance.now() - playStartedAt));
+      const startTimer = window.setTimeout(() => {
+        handle.started();
+        const hideTimer = window.setTimeout(() => {
+          void hideLauncherWhenPlaying();
+        }, fxSettleMs);
+        guardTimers.current.push(hideTimer);
+      }, hold);
+      guardTimers.current.push(startTimer);
       const timer = window.setTimeout(() => {
         launchingRef.current.delete(game.id);
         guardTimers.current = guardTimers.current.filter((id) => id !== timer);
-      }, 900);
+      }, hold + fxSettleMs);
       guardTimers.current.push(timer);
     };
 

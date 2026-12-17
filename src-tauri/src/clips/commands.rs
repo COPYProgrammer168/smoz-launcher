@@ -168,39 +168,50 @@ fn map_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
 }
 
 #[tauri::command]
-pub fn trim_clip(app: AppHandle, request: crate::clips::edit::TrimRequest) -> Result<Clip, String> {
-    let clip = load_clip(&app, &request.clip_id)?;
-    crate::clips::edit::trim_clip(&app, &clip, request.start_s, request.end_s, request.mode)
+pub async fn trim_clip(
+    app: AppHandle,
+    request: crate::clips::edit::TrimRequest,
+) -> Result<Clip, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = load_clip(&app, &request.clip_id)?;
+        crate::clips::edit::trim_clip(&app, &clip, request.start_s, request.end_s, request.mode)
+    })
+    .await
+    .map_err(|error| format!("Clip trim task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn export_clip_edit(
+pub async fn export_clip_edit(
     app: AppHandle,
     id: String,
     mode: crate::clips::edit::TrimMode,
 ) -> Result<Clip, String> {
-    let parent = load_clip(&app, &id)?;
-    let edit = parent
-        .edit
-        .as_ref()
-        .ok_or_else(|| "Save the edit decision list before exporting.".to_string())?;
-    let sources = edit
-        .segments
-        .iter()
-        .map(|segment| load_clip(&app, &segment.clip_id))
-        .collect::<Result<Vec<_>, _>>()?;
-    let result = crate::clips::edit::export_edit(&app, &parent, edit, &sources, mode)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = load_clip(&app, &id)?;
+        let edit = parent
+            .edit
+            .as_ref()
+            .ok_or_else(|| "Save the edit decision list before exporting.".to_string())?;
+        let sources = edit
+            .segments
+            .iter()
+            .map(|segment| load_clip(&app, &segment.clip_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = crate::clips::edit::export_edit(&app, &parent, edit, &sources, mode)?;
 
-    let state = app.state::<AppState>();
-    let conn = db::lock_mutex(&state.db)?;
-    if let Err(error) = insert_clip(&conn, &result) {
-        let _ = std::fs::remove_file(&result.path);
-        if let Some(path) = result.thumb_path.as_ref() {
-            let _ = std::fs::remove_file(path);
+        let state = app.state::<AppState>();
+        let conn = db::lock_mutex(&state.db)?;
+        if let Err(error) = insert_clip(&conn, &result) {
+            let _ = std::fs::remove_file(&result.path);
+            if let Some(path) = result.thumb_path.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.to_string());
         }
-        return Err(error.to_string());
-    }
-    Ok(result)
+        Ok(result)
+    })
+    .await
+    .map_err(|error| format!("Clip export task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -243,90 +254,110 @@ pub fn save_clip_edit(
 }
 
 #[tauri::command]
-pub fn export_clip(
+pub async fn export_clip(
     app: AppHandle,
     id: String,
     preset: crate::clips::edit::ExportPreset,
 ) -> Result<String, String> {
-    let clip = load_clip(&app, &id)?;
-    let path = crate::clips::edit::export_clip(&app, &clip, preset)?;
-    Ok(path.display().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = load_clip(&app, &id)?;
+        let path = crate::clips::edit::export_clip(&app, &clip, preset)?;
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|error| format!("Clip export task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn rename_clip(app: AppHandle, id: String, name: String) -> Result<Clip, String> {
-    let clip = load_clip(&app, &id)?;
-    crate::clips::edit::rename_clip(&app, &clip, &name)
+pub async fn rename_clip(app: AppHandle, id: String, name: String) -> Result<Clip, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = load_clip(&app, &id)?;
+        crate::clips::edit::rename_clip(&app, &clip, &name)
+    })
+    .await
+    .map_err(|error| format!("Clip rename task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn recycle_clip(app: AppHandle, id: String) -> Result<(), String> {
-    let clip = load_clip(&app, &id)?;
-    crate::clips::edit::recycle_clip(&app, &clip)
+pub async fn recycle_clip(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = load_clip(&app, &id)?;
+        crate::clips::edit::recycle_clip(&app, &clip)
+    })
+    .await
+    .map_err(|error| format!("Clip recycle task failed: {error}"))?
 }
 
 /// Copies the clip file itself to the Windows clipboard, so it can be pasted
 /// into Telegram/Discord as an attachment.
 #[tauri::command]
-pub fn copy_clip_file(path: String) -> Result<(), String> {
-    let source = std::path::PathBuf::from(&path);
-    if !source.is_file() {
-        return Err("That clip file no longer exists.".to_string());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows::Win32::System::Memory::{
-            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
-        };
-        use windows::Win32::System::Ole::CF_HDROP;
-        use windows::Win32::UI::Shell::DROPFILES;
-
-        // DROPFILES header + double-null-terminated UTF-16 path list.
-        let mut path_wide: Vec<u16> = source
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .chain(std::iter::once(0))
-            .collect();
-        let header_len = std::mem::size_of::<DROPFILES>();
-        let bytes = header_len + path_wide.len() * 2;
-
-        unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes)
-                .map_err(|error| format!("Could not allocate clipboard memory: {error}"))?;
-            let pointer = GlobalLock(handle);
-            if pointer.is_null() {
-                return Err("Could not lock clipboard memory.".to_string());
-            }
-            let base = pointer as *mut u8;
-            let dropfiles = base as *mut DROPFILES;
-            (*dropfiles).pFiles = header_len as u32;
-            (*dropfiles).fWide = true.into();
-            let target = base.add(header_len) as *mut u16;
-            std::ptr::copy_nonoverlapping(path_wide.as_mut_ptr(), target, path_wide.len());
-            let _ = GlobalUnlock(handle);
-
-            OpenClipboard(None)
-                .map_err(|error| format!("Could not open the clipboard: {error}"))?;
-            let _ = EmptyClipboard();
-            let result = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(handle.0)));
-            let _ = CloseClipboard();
-            if result.is_err() {
-                return Err("Could not put the clip on the clipboard.".to_string());
-            }
+pub async fn copy_clip_file(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = std::path::PathBuf::from(&path);
+        if !source.is_file() {
+            return Err("That clip file no longer exists.".to_string());
         }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Err("Copying clip files is only supported on Windows.".to_string())
-    }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            };
+            use windows::Win32::System::Memory::{
+                GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+            };
+            use windows::Win32::System::Ole::CF_HDROP;
+            use windows::Win32::UI::Shell::DROPFILES;
+
+            // DROPFILES header + double-null-terminated UTF-16 path list.
+            let mut path_wide: Vec<u16> = source
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .chain(std::iter::once(0))
+                .collect();
+            let header_len = std::mem::size_of::<DROPFILES>();
+            let bytes = header_len + path_wide.len() * 2;
+
+            unsafe {
+                let handle = GlobalAlloc(GMEM_MOVEABLE, bytes)
+                    .map_err(|error| format!("Could not allocate clipboard memory: {error}"))?;
+                let pointer = GlobalLock(handle);
+                if pointer.is_null() {
+                    return Err("Could not lock clipboard memory.".to_string());
+                }
+                let base = pointer as *mut u8;
+                let dropfiles = base as *mut DROPFILES;
+                (*dropfiles).pFiles = header_len as u32;
+                (*dropfiles).fWide = true.into();
+                let target = base.add(header_len) as *mut u16;
+                std::ptr::copy_nonoverlapping(
+                    path_wide.as_mut_ptr(),
+                    target,
+                    path_wide.len(),
+                );
+                let _ = GlobalUnlock(handle);
+
+                OpenClipboard(None)
+                    .map_err(|error| format!("Could not open the clipboard: {error}"))?;
+                let _ = EmptyClipboard();
+                let result = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(handle.0)));
+                let _ = CloseClipboard();
+                if result.is_err() {
+                    return Err("Could not put the clip on the clipboard.".to_string());
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err("Copying clip files is only supported on Windows.".to_string())
+        }
+    })
+    .await
+    .map_err(|error| format!("Clip copy task failed: {error}"))?
 }
 
 fn load_clip(app: &AppHandle, id: &str) -> Result<Clip, String> {
@@ -348,67 +379,83 @@ fn load_clip(app: &AppHandle, id: &str) -> Result<Clip, String> {
 }
 
 #[tauri::command]
-pub fn cleanup_clip_storage(app: AppHandle) -> Result<usize, String> {
-    let settings = ClipSettings::load(&app);
-    let max = u64::from(settings.max_storage_gb) * 1024 * 1024 * 1024;
-    Ok(crate::clips::edit::cleanup_overflow(&app, max))
+pub async fn cleanup_clip_storage(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = ClipSettings::load(&app);
+        let max = u64::from(settings.max_storage_gb) * 1024 * 1024 * 1024;
+        Ok::<_, String>(crate::clips::edit::cleanup_overflow(&app, max))
+    })
+    .await
+    .map_err(|error| format!("Clip cleanup task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn clip_storage_usage(
-    app: AppHandle,
-    state: State<'_, ClipBufferService>,
-) -> Result<(u64, u64), String> {
-    Ok(state.storage_usage(&app))
+pub async fn clip_storage_usage(app: AppHandle) -> Result<(u64, u64), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ClipBufferService>();
+        Ok::<_, String>(state.storage_usage(&app))
+    })
+    .await
+    .map_err(|error| format!("Clip storage task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn clip_buffer_status(
-    state: State<'_, ClipBufferService>,
-    app: AppHandle,
-) -> Result<ClipBufferStatus, String> {
-    Ok(state.status(&app))
+pub async fn clip_buffer_status(app: AppHandle) -> Result<ClipBufferStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ClipBufferService>();
+        Ok::<_, String>(state.status(&app))
+    })
+    .await
+    .map_err(|error| format!("Clip buffer status task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn clip_save(
+pub async fn clip_save(
     app: AppHandle,
-    state: State<'_, ClipBufferService>,
     pre_seconds: Option<u32>,
     post_seconds: Option<u32>,
 ) -> Result<Clip, String> {
-    let settings = ClipSettings::load(&app);
-    let pre = pre_seconds.unwrap_or(settings.save_length_minutes.saturating_mul(60));
-    let post = post_seconds.unwrap_or(settings.post_roll_seconds);
-    // Show "SAVING..." in the overlay during the post-roll, then report.
-    let _ = app.emit("clip-saving", ());
-    match state.save(&app, pre, post) {
-        Ok(clip) => {
-            if settings.save_sound {
-                let _ = app.emit("clip-save-sound", ());
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = ClipSettings::load(&app);
+        let pre = pre_seconds.unwrap_or(settings.save_length_minutes.saturating_mul(60));
+        let post = post_seconds.unwrap_or(settings.post_roll_seconds);
+        // Show "SAVING..." in the overlay during the post-roll, then report.
+        let _ = app.emit("clip-saving", ());
+        let state = app.state::<ClipBufferService>();
+        match state.save(&app, pre, post) {
+            Ok(clip) => {
+                if settings.save_sound {
+                    let _ = app.emit("clip-save-sound", ());
+                }
+                let _ = app.emit("clip-saved-ui", &clip);
+                Ok(clip)
             }
-            let _ = app.emit("clip-saved-ui", &clip);
-            Ok(clip)
+            Err(error) => {
+                let _ = app.emit("clip-error", &error);
+                Err(error)
+            }
         }
-        Err(error) => {
-            let _ = app.emit("clip-error", &error);
-            Err(error)
-        }
-    }
+    })
+    .await
+    .map_err(|error| format!("Clip save task failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn clip_set_save_length(
+pub async fn clip_set_save_length(
     app: AppHandle,
-    state: State<'_, ClipBufferService>,
     minutes: u32,
 ) -> Result<ClipBufferStatus, String> {
-    if !matches!(minutes, 1 | 2 | 3 | 5) {
-        return Err("Replay length must be 1, 2, 3, or 5 minutes.".to_string());
-    }
-    let mut settings = ClipSettings::load(&app);
-    settings.save_length_minutes = minutes;
-    state.apply_settings(&app, settings)
+    tauri::async_runtime::spawn_blocking(move || {
+        if !matches!(minutes, 1 | 2 | 3 | 5) {
+            return Err("Replay length must be 1, 2, 3, or 5 minutes.".to_string());
+        }
+        let mut settings = ClipSettings::load(&app);
+        settings.save_length_minutes = minutes;
+        let state = app.state::<ClipBufferService>();
+        state.apply_settings(&app, settings)
+    })
+    .await
+    .map_err(|error| format!("Clip settings task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -417,13 +464,17 @@ pub fn get_clip_settings(app: AppHandle) -> Result<ClipSettings, String> {
 }
 
 #[tauri::command]
-pub fn set_clip_settings(
+pub async fn set_clip_settings(
     app: AppHandle,
-    state: State<'_, ClipBufferService>,
     settings: ClipSettings,
 ) -> Result<ClipBufferStatus, String> {
-    let settings = settings.sanitized();
-    state.apply_settings(&app, settings)
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = settings.sanitized();
+        let state = app.state::<ClipBufferService>();
+        state.apply_settings(&app, settings)
+    })
+    .await
+    .map_err(|error| format!("Clip settings task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -448,28 +499,33 @@ pub fn list_clips(state: State<'_, AppState>) -> Result<Vec<Clip>, String> {
 }
 
 #[tauri::command]
-pub fn delete_clip(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let conn = db::lock_mutex(&state.db)?;
-    let paths: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT path, thumb_path FROM clips WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    let (path, thumb) = paths.ok_or_else(|| "That clip no longer exists.".to_string())?;
+pub async fn delete_clip(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let conn = db::lock_mutex(&state.db)?;
+        let paths: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT path, thumb_path FROM clips WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let (path, thumb) = paths.ok_or_else(|| "That clip no longer exists.".to_string())?;
 
-    conn.execute("DELETE FROM clips WHERE id = ?1", params![id])
-        .map_err(|error| error.to_string())?;
-    drop(conn);
+        conn.execute("DELETE FROM clips WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+        drop(conn);
 
-    let _ = std::fs::remove_file(&path);
-    if let Some(thumb) = thumb {
-        let _ = std::fs::remove_file(thumb);
-    }
-    let _ = app.emit("clip-deleted", id);
-    Ok(())
+        let _ = std::fs::remove_file(&path);
+        if let Some(thumb) = thumb {
+            let _ = std::fs::remove_file(thumb);
+        }
+        let _ = app.emit("clip-deleted", id);
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Clip delete task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -527,13 +583,15 @@ pub fn open_clip(path: String) -> Result<(), String> {
 
 /// Debug-only helper used by the temporary UI button.
 #[tauri::command]
-pub fn clip_debug_state(
-    app: AppHandle,
-    state: State<'_, ClipBufferService>,
-) -> Result<ClipBufferStatus, String> {
-    let status = state.status(&app);
-    eprintln!("[clips] status={status:?}");
-    Ok(status)
+pub async fn clip_debug_state(app: AppHandle) -> Result<ClipBufferStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ClipBufferService>();
+        let status = state.status(&app);
+        eprintln!("[clips] status={status:?}");
+        Ok(status)
+    })
+    .await
+    .map_err(|error| format!("Clip debug task failed: {error}"))?
 }
 
 // Keep the buffer module reachable for the service (and silence dead_code on

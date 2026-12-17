@@ -3,5 +3,12 @@
   "identifier": "overlay-settings",
   "description": "Permissions for the interactive in-game settings panel",
   "windows": ["overlay-settings"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-position",
+    "core:window:allow-outer-position",
+    "core:window:allow-scale-factor",
+    "core:window:allow-current-monitor"
+  ]
 }

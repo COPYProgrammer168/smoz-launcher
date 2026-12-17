@@ -30,10 +30,10 @@ const STATUS_STEPS = [
   "Energizing interface...",
 ];
 
-const MIN_VISIBLE_MS = 1800;
+const MIN_VISIBLE_MS = 3000;
 const EXIT_HANDOFF_MS = 340;
-const BOLT_LIFETIME_MS = 170;
-const SLASH_LIFETIME_MS = 420;
+const BOLT_LIFETIME_MS = 420;
+const SLASH_LIFETIME_MS = 460;
 const PROGRESS_WIDTH = 280;
 
 function displace(a: Point, b: Point, depth: number, amplitude: number): Point[] {
@@ -68,9 +68,9 @@ function makeBolt(id: number, width: number, height: number, target: Point, fina
     x: target.x + (Math.random() - 0.5) * width * 0.1,
     y: target.y + (Math.random() - 0.5) * height * 0.06,
   };
-  const points = displace(start, end, final ? 5 : 4, width * (final ? 0.05 : 0.032));
+  const points = displace(start, end, final ? 4 : 3, width * (final ? 0.06 : 0.045));
   const paths: Point[][] = [points];
-  const branchCount = final ? 3 : 1 + Math.floor(Math.random() * 2);
+  const branchCount = final ? 4 : 2 + Math.floor(Math.random() * 2);
   for (let branch = 0; branch < branchCount; branch += 1) {
     const origin = points[2 + Math.floor(Math.random() * Math.max(1, points.length - 4))];
     if (!origin) continue;
@@ -95,9 +95,8 @@ export default function SplashScreen({ exiting, onExitStart }: SplashScreenProps
   const [bolts, setBolts] = useState<Bolt[]>([]);
   const [slashes, setSlashes] = useState<Slash[]>([]);
   const [slashed, setSlashed] = useState(false);
-  const [flashId, setFlashId] = useState(0);
-  const [flashFinal, setFlashFinal] = useState(false);
-  const [flareId, setFlareId] = useState(0);
+  const [hit, setHit] = useState(false);
+  const [impactId, setImpactId] = useState(0);
   const [glitching, setGlitching] = useState(false);
   const [size, setSize] = useState(() => ({
     w: typeof window === "undefined" ? 0 : window.innerWidth,
@@ -166,9 +165,12 @@ export default function SplashScreen({ exiting, onExitStart }: SplashScreenProps
         fresh.push(makeBolt(baseId * 10 + index, w, h, target, final));
       }
       setBolts((previous) => [...previous, ...fresh].slice(-2));
-      setFlashFinal(final);
-      setFlashId((value) => value + 1);
-      setFlareId((value) => value + 1);
+      const impactDelay = final ? 140 : 110;
+      schedule(() => {
+        setImpactId((value) => value + 1);
+        setHit(true);
+      }, impactDelay);
+      schedule(() => setHit(false), impactDelay + 380);
       schedule(
         () => {
           setBolts((previous) =>
@@ -266,7 +268,7 @@ export default function SplashScreen({ exiting, onExitStart }: SplashScreenProps
           triggerBolt(false);
         }
         arm();
-      }, 700 + Math.random() * 1100);
+      }, 1800 + Math.random() * 1600);
     };
     arm();
 
@@ -325,24 +327,24 @@ export default function SplashScreen({ exiting, onExitStart }: SplashScreenProps
           <g key={bolt.id} className={cn("splash-bolt", bolt.final && "is-final")}>
             {bolt.paths.map((path, index) => (
               <g key={index}>
-                <polyline points={toPoints(path)} className="splash-bolt-glow" />
-                <polyline points={toPoints(path)} className="splash-bolt-mid" />
-                <polyline points={toPoints(path)} className="splash-bolt-core" />
+                <polyline points={toPoints(path)} pathLength={1} className="splash-bolt-glow" />
+                <polyline points={toPoints(path)} pathLength={1} className="splash-bolt-mid" />
+                <polyline points={toPoints(path)} pathLength={1} className="splash-bolt-core" />
               </g>
             ))}
           </g>
         ))}
         {slashes.map((slash) => (
           <g key={`slash-${slash.id}`} className="splash-slash">
-            <polyline points={toPoints(slash.path)} className="splash-slash-glow" />
-            <polyline points={toPoints(slash.path)} className="splash-slash-mid" />
-            <polyline points={toPoints(slash.path)} className="splash-slash-core" />
+            <polyline points={toPoints(slash.path)} pathLength={1} className="splash-slash-glow" />
+            <polyline points={toPoints(slash.path)} pathLength={1} className="splash-slash-mid" />
+            <polyline points={toPoints(slash.path)} pathLength={1} className="splash-slash-core" />
           </g>
         ))}
       </svg>
 
       <div className="splash-content">
-        <div className="splash-logo-wrap">
+        <div className={cn("splash-logo-wrap", hit && "is-hit")}>
           <div aria-hidden className="splash-logo-glow" />
           <div ref={logoRef} className={cn("splash-logo", slashed && "is-slashed")}>
             <LogoMark className="h-full w-full" />
@@ -361,7 +363,9 @@ export default function SplashScreen({ exiting, onExitStart }: SplashScreenProps
               />
             </svg>
           </div>
-          {flareId > 0 && <div key={flareId} aria-hidden className="splash-logo-flare" />}
+          {impactId > 0 && (
+            <div key={impactId} aria-hidden className="splash-logo-bloom" />
+          )}
         </div>
 
         <h1 className={cn("splash-title", glitching && "is-glitching")} aria-label="SMOZ">
@@ -397,10 +401,6 @@ export default function SplashScreen({ exiting, onExitStart }: SplashScreenProps
           {STATUS_STEPS[step]}
         </p>
       </div>
-
-      {flashId > 0 && (
-        <div key={flashId} aria-hidden className={cn("splash-flash", flashFinal && "is-final")} />
-      )}
     </div>
   );
 }

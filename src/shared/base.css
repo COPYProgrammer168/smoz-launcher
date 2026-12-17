@@ -1,0 +1,88 @@
+/*
+ * Base window theme. Loaded by every window through shared/theme.ts.
+ *
+ * `--window-bg` defaults to the launcher void color. Transparent overlay
+ * windows override it with `--window-bg: transparent` in their own stylesheet,
+ * which keeps the floating glass panels see-through while still guaranteeing
+ * that no window ever falls back to a white page + serif font.
+ *
+ * Everything lives in `@layer base` so the shared component styles in
+ * `@layer components` (button variants, toggles, sliders) keep their explicit
+ * colors: unlayered rules would otherwise outrank every layered rule and force
+ * `color: inherit` onto all buttons.
+ */
+@layer base {
+  :root {
+    color-scheme: dark;
+    --window-bg: #07080f;
+    --primary-font: var(--font-hud, "Rajdhani", "Segoe UI", sans-serif);
+    --secondary-font: var(--font-display, "Orbitron", "Rajdhani", sans-serif);
+    --accent-gold: var(--accent, #ffd479);
+    --accent-gold-strong: var(--accent-strong, #f2a93b);
+    --accent-crimson: var(--accent-warm, #e5384f);
+    --panel-surface: linear-gradient(
+      155deg,
+      rgba(17, 22, 34, 0.94),
+      rgba(6, 9, 15, 0.96)
+    );
+    --panel-border: rgba(255, 212, 121, 0.24);
+    --panel-text: #f3eee0;
+    --panel-muted: #9a9486;
+    font-family: var(--primary-font);
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+  }
+
+  html,
+  body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: var(--window-bg);
+    color-scheme: dark;
+    user-select: none;
+  }
+
+  body {
+    color: var(--panel-text);
+    font-family: var(--primary-font);
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgba(255, 212, 121, 0.75);
+    outline-offset: 2px;
+  }
+
+  /*
+   * Suspended chrome: the launcher window is hidden, minimized, or unfocused
+   * for a long stretch (typically while a game is running). Pausing every
+   * animation and hiding the decorative layers stops WebView2 from repainting
+   * the main window at all, which is the single biggest idle CPU cost in the
+   * app.
+   */
+  html.is-suspended *,
+  html.is-suspended *::before,
+  html.is-suspended *::after {
+    animation-play-state: paused !important;
+    transition: none !important;
+  }
+
+  html.is-suspended .space-backdrop,
+  html.is-suspended .space-stars,
+  html.is-suspended .space-grid {
+    display: none !important;
+  }
+}

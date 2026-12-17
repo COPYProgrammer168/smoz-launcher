@@ -11,6 +11,7 @@ export default defineConfig({
         main: "index.html",
         overlay: "overlay.html",
         overlaySettings: "overlay-settings.html",
+        filter: "filter.html",
       },
     },
   },

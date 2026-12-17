@@ -32,7 +32,7 @@ export default function App() {
         <Route element={<AppShell chrome={phase} />}>
           <Route
             index
-            element={phase === "loading" ? null : <Navigate to="/library" replace />}
+            element={<Navigate to="/library" replace />}
           />
           <Route path="/library" element={<LibraryPage />} />
           <Route path="/apps" element={<AppsPage />} />

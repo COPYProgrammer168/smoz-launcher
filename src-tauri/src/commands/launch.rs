@@ -52,7 +52,7 @@ pub(crate) fn parse_args(input: &str) -> Vec<String> {
 
 // PID -> (parent PID, exe name)
 #[cfg(windows)]
-fn process_snapshot() -> HashMap<u32, (u32, String)> {
+pub(crate) fn process_snapshot() -> HashMap<u32, (u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -89,7 +89,7 @@ fn process_snapshot() -> HashMap<u32, (u32, String)> {
 }
 
 #[cfg(not(windows))]
-fn process_snapshot() -> HashMap<u32, (u32, String)> {
+pub(crate) fn process_snapshot() -> HashMap<u32, (u32, String)> {
     HashMap::new()
 }
 
@@ -382,13 +382,101 @@ fn spawn_with_job(game: &Game) -> Result<(Option<u32>, Option<usize>), String> {
 // Liveness
 // ---------------------------------------------------------------------------
 
-fn watch_alive(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> Option<u32> {
-    let w = track.watch_process.as_deref().filter(|s| !s.is_empty())?;
+pub(crate) fn watch_alive(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> Option<u32> {
+    let w = track.watch_process.as_deref().filter(|s| !s.trim().is_empty())?;
     let want = w.rsplit('\\').next().unwrap_or(w).to_ascii_lowercase();
     snap.iter()
         .filter(|(pid, _)| !track.baseline.contains(pid))
         .find(|(_, (_, name))| name.eq_ignore_ascii_case(&want))
         .map(|(pid, _)| *pid)
+}
+
+fn has_watch_process(track: &TrackedGame) -> bool {
+    track
+        .watch_process
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// PID whose process tree should be captured for a tracked game. When a watch
+/// process is configured the launcher root is never an acceptable answer.
+pub(crate) fn capture_primary_pid(
+    track: &TrackedGame,
+    snap: &HashMap<u32, (u32, String)>,
+) -> Option<u32> {
+    if has_watch_process(track) {
+        return watch_alive(track, snap);
+    }
+    if let Some(primary) = track.game_primary_pid {
+        if snap.contains_key(&primary) {
+            return Some(primary);
+        }
+    }
+    if let Some(root) = track.root_pid {
+        if snap.contains_key(&root) {
+            return Some(root);
+        }
+    }
+    track
+        .game_pids
+        .iter()
+        .copied()
+        .find(|pid| snap.contains_key(pid))
+        .or_else(|| {
+            track
+                .tracked_pids
+                .iter()
+                .copied()
+                .find(|pid| !track.baseline.contains(pid) && snap.contains_key(pid))
+        })
+}
+
+/// All PIDs that may own the game's visible window. For watched games this is
+/// the watch process and its descendants only, so a launcher window can never
+/// be picked up as the game.
+pub(crate) fn capture_process_pids(
+    track: &TrackedGame,
+    snap: &HashMap<u32, (u32, String)>,
+) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    if has_watch_process(track) {
+        let Some(watch) = watch_alive(track, snap) else {
+            return pids;
+        };
+        pids.insert(watch);
+        for &pid in snap.keys() {
+            if is_descendant(pid, watch, snap) {
+                pids.insert(pid);
+            }
+        }
+        if let Some(root) = track.root_pid {
+            if root != watch {
+                pids.remove(&root);
+            }
+        }
+        for pid in &track.baseline {
+            pids.remove(pid);
+        }
+        return pids;
+    }
+    if let Some(root) = track.root_pid {
+        for &pid in snap.keys() {
+            if is_descendant(pid, root, snap) {
+                pids.insert(pid);
+            }
+        }
+    }
+    for &pid in track
+        .game_primary_pid
+        .iter()
+        .chain(track.game_pids.iter())
+        .chain(track.tracked_pids.iter())
+    {
+        if !track.baseline.contains(&pid) && snap.contains_key(&pid) {
+            pids.insert(pid);
+        }
+    }
+    pids
 }
 
 fn root_tree_alive(track: &TrackedGame, snap: &HashMap<u32, (u32, String)>) -> bool {
@@ -650,6 +738,24 @@ pub fn launch_game(
     Ok(session)
 }
 
+/// Hides the launcher window once the launch animation has played. The
+/// frontend calls this after its launch sequence so the animation is not cut
+/// off; the tray icon restores the window. Respects the "hide while playing"
+/// setting.
+#[tauri::command]
+pub fn hide_launcher_window(app: AppHandle) {
+    if let Some(overlay) = app.try_state::<crate::overlay::OverlayService>() {
+        if !overlay.hide_launcher_on_game() {
+            return;
+        }
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        if main.is_visible().unwrap_or(false) {
+            let _ = main.hide();
+        }
+    }
+}
+
 fn query_game(conn: &rusqlite::Connection, id: &str) -> Option<Game> {
     conn.query_row(
         &format!("SELECT {GAME_COLUMNS} FROM games WHERE id = ?1"),
@@ -795,30 +901,32 @@ pub fn active_sessions(state: State<'_, AppState>) -> Result<Vec<String>, String
 }
 
 #[tauri::command]
-pub fn end_active_session(
-    id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    // Kill the whole tracked set first, then end the session.
-    {
-        let running = state
-            .running
-            .lock()
-            .map_err(|_| "Tracker unavailable.".to_string())?;
-        if let Some(t) = running.get(&id) {
-            kill_tracked(&t.clone());
+pub async fn end_active_session(id: String, app: AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        // Kill the whole tracked set first, then end the session.
+        {
+            let running = state
+                .running
+                .lock()
+                .map_err(|_| "Tracker unavailable.".to_string())?;
+            if let Some(t) = running.get(&id) {
+                kill_tracked(&t.clone());
+            }
         }
-    }
-    let _ = finish_and_emit(&app, &state, &id);
-    Ok(())
+        let _ = finish_and_emit(&handle, &state, &id);
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("End session task failed: {error}"))?
 }
 
 // ---------------------------------------------------------------------------
 // Monitor thread
 // ---------------------------------------------------------------------------
 
-fn maybe_start_clip_buffer(app: &AppHandle) {
+fn maybe_start_clip_buffer(app: &AppHandle, snap: &HashMap<u32, (u32, String)>) {
     let Some(clips) = app.try_state::<crate::clips::ClipBufferService>() else {
         return;
     };
@@ -835,31 +943,31 @@ fn maybe_start_clip_buffer(app: &AppHandle) {
     }
 
     let state = app.state::<AppState>();
-    let candidate: Option<(String, String, String, Option<u32>)> = {
+    let candidate: Option<(String, String, String)> = {
         let Ok(running) = state.running.lock() else {
             return;
         };
         running.values().find_map(|track| {
-            let pid = track
-                .game_primary_pid
-                .or(track.root_pid)
-                .or_else(|| track.game_pids.iter().next().copied());
-            let pid = pid?;
+            let pids = capture_process_pids(track, snap);
+            if pids.is_empty()
+                || crate::recording::find_game_window_for_pids(&pids).is_none()
+            {
+                return None;
+            }
             Some((
                 track.game_id.clone(),
                 track.game_name.clone(),
                 track.session_id.clone(),
-                Some(pid),
             ))
         })
     };
 
-    if let Some((game_id, game_name, session_id, pid)) = candidate {
-        clips.start_for_session(app, &game_id, &game_name, &session_id, pid);
+    if let Some((game_id, game_name, session_id)) = candidate {
+        clips.start_for_session(app, &game_id, &game_name, &session_id);
     }
 }
 
-fn maybe_start_auto_record(app: &AppHandle) {
+fn maybe_start_auto_record(app: &AppHandle, snap: &HashMap<u32, (u32, String)>) {
     let Some(recorder) = app.try_state::<crate::recording::RecorderService>() else {
         return;
     };
@@ -875,12 +983,10 @@ fn maybe_start_auto_record(app: &AppHandle) {
         running
             .values()
             .map(|track| {
-                let pid = track.game_primary_pid.or_else(|| {
-                    if track.watch_process.is_none() {
-                        track.root_pid
-                    } else {
-                        None
-                    }
+                let pid = capture_primary_pid(track, snap).filter(|_| {
+                    let pids = capture_process_pids(track, snap);
+                    !pids.is_empty()
+                        && crate::recording::find_game_window_for_pids(&pids).is_some()
                 });
                 (
                     track.game_id.clone(),
@@ -908,6 +1014,8 @@ fn maybe_start_auto_record(app: &AppHandle) {
             game_id: Some(game_id.clone()),
             auto: true,
             include_audio: Some(true),
+            window_hwnd: None,
+            include_overlay: None,
         };
         if recorder.start(app, input).is_ok() {
             eprintln!("[recording] auto-record started for game={game_id} pid={pid}");
@@ -940,12 +1048,35 @@ pub fn start_monitor(app: AppHandle) {
             }
             continue;
         }
-        maybe_start_clip_buffer(&app);
+        let snap = process_snapshot();
+        for id in &ids {
+            let track_opt = { state.running.lock().ok().and_then(|m| m.get(id).cloned()) };
+            let Some(track) = track_opt else { continue };
+            if has_watch_process(&track) {
+                if let Some(pid) = watch_alive(&track, &snap) {
+                    if let Ok(mut m) = state.running.lock() {
+                        if let Some(t) = m.get_mut(id) {
+                            t.tracked_pids.insert(pid);
+                            t.game_primary_pid = Some(pid);
+                            t.game_pids.insert(pid);
+                            for &desc in snap.keys() {
+                                if is_descendant(desc, pid, &snap) {
+                                    t.game_pids.insert(desc);
+                                }
+                            }
+                            t.game_seen = true;
+                            t.watch_seen = true;
+                            t.last_game_seen = Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+        maybe_start_clip_buffer(&app, &snap);
         if let Some(clips) = app.try_state::<crate::clips::ClipBufferService>() {
             clips.tick(&app);
         }
-        maybe_start_auto_record(&app);
-        let snap = process_snapshot();
+        maybe_start_auto_record(&app, &snap);
 
         for id in ids {
             // Snapshot the track (clone) without holding the lock during work.
@@ -1121,4 +1252,113 @@ pub fn start_monitor(app: AppHandle) {
         app.state::<crate::metrics::MetricsService>()
             .sync_lifecycle(&app);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(
+        watch_process: Option<&str>,
+        root_pid: Option<u32>,
+        game_primary_pid: Option<u32>,
+    ) -> TrackedGame {
+        TrackedGame {
+            game_id: "game".to_string(),
+            session_id: "session".to_string(),
+            game_name: "Game".to_string(),
+            root_pid,
+            job_handle: None,
+            exe_name: "launcher.exe".to_string(),
+            watch_process: watch_process.map(str::to_string),
+            baseline: HashSet::new(),
+            install_folder: String::new(),
+            auto_record: false,
+            auto_record_started: false,
+            started_at: String::new(),
+            last_heartbeat: Instant::now(),
+            game_seen: false,
+            watch_seen: false,
+            last_game_seen: Instant::now(),
+            tracked_pids: HashSet::new(),
+            game_pids: HashSet::new(),
+            game_primary_pid,
+        }
+    }
+
+    #[test]
+    fn watch_targets_the_watch_tree_and_never_the_launcher() {
+        let snap = HashMap::from([
+            (100, (1, "launcher.exe".to_string())),
+            (200, (100, "launcher_child.exe".to_string())),
+            (300, (100, "Game.exe".to_string())),
+            (400, (300, "game_helper.exe".to_string())),
+        ]);
+        let tracked = track(Some("Game.exe"), Some(100), None);
+
+        assert_eq!(capture_primary_pid(&tracked, &snap), Some(300));
+        let pids = capture_process_pids(&tracked, &snap);
+        assert_eq!(pids, HashSet::from([300, 400]));
+        assert!(!pids.contains(&100));
+        assert!(!pids.contains(&200));
+    }
+
+    #[test]
+    fn watch_waiting_for_the_game_has_no_capture_target() {
+        let snap = HashMap::from([
+            (100, (1, "launcher.exe".to_string())),
+            (200, (100, "launcher_child.exe".to_string())),
+        ]);
+        let tracked = track(Some("Game.exe"), Some(100), Some(100));
+
+        assert_eq!(capture_primary_pid(&tracked, &snap), None);
+        assert!(capture_process_pids(&tracked, &snap).is_empty());
+    }
+
+    #[test]
+    fn watch_ignores_baseline_processes_with_the_same_name() {
+        let snap = HashMap::from([
+            (100, (1, "launcher.exe".to_string())),
+            (500, (1, "Game.exe".to_string())),
+            (700, (100, "Game.exe".to_string())),
+        ]);
+        let mut tracked = track(Some("Game.exe"), Some(100), None);
+        tracked.baseline.insert(500);
+
+        assert_eq!(capture_primary_pid(&tracked, &snap), Some(700));
+        assert_eq!(
+            capture_process_pids(&tracked, &snap),
+            HashSet::from([700])
+        );
+    }
+
+    #[test]
+    fn watch_matching_the_launched_root_keeps_that_game_process() {
+        let snap = HashMap::from([
+            (100, (1, "Game.exe".to_string())),
+            (200, (100, "game_helper.exe".to_string())),
+        ]);
+        let tracked = track(Some("Game.exe"), Some(100), None);
+
+        assert_eq!(capture_primary_pid(&tracked, &snap), Some(100));
+        assert_eq!(
+            capture_process_pids(&tracked, &snap),
+            HashSet::from([100, 200])
+        );
+    }
+
+    #[test]
+    fn non_watch_games_keep_root_and_metrics_fallback() {
+        let snap = HashMap::from([
+            (100, (1, "game.exe".to_string())),
+            (200, (100, "game_child.exe".to_string())),
+        ]);
+        let tracked = track(None, Some(100), None);
+
+        assert_eq!(capture_primary_pid(&tracked, &snap), Some(100));
+        assert_eq!(
+            capture_process_pids(&tracked, &snap),
+            HashSet::from([100, 200])
+        );
+    }
 }

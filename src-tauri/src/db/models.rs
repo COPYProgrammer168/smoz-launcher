@@ -113,6 +113,8 @@ pub struct Recording {
     #[serde(default)]
     pub game_name: Option<String>,
     pub path: String,
+    #[serde(default)]
+    pub thumb_path: Option<String>,
     pub mode: String,
     pub auto: bool,
     #[serde(default)]

@@ -185,8 +185,9 @@ pub struct ClipSettings {
     /// Storage cap for the rolling buffer in GB.
     pub max_storage_gb: u32,
     pub capture_mode: ClipCaptureMode,
-    /// Bake the SMOZ overlay into clips. Enabled by default.
-    #[serde(default = "default_include_overlay")]
+    /// Bake the SMOZ overlay into clips. Off by default: capturing the overlay
+    /// costs extra compositing work and is rarely wanted in a saved clip.
+    #[serde(default)]
     pub include_overlay: bool,
     /// Global hotkey that saves a clip. Empty disables the hotkey.
     pub hotkey: String,
@@ -211,11 +212,7 @@ pub struct ClipSettings {
 }
 
 fn settings_version() -> u32 {
-    2
-}
-
-fn default_include_overlay() -> bool {
-    true
+    3
 }
 
 fn default_save_length_minutes() -> u32 {
@@ -227,8 +224,10 @@ fn default_bookmark_hotkey() -> String {
 }
 
 fn migrate_settings(mut settings: ClipSettings) -> ClipSettings {
-    if settings.version == 1 {
-        settings.include_overlay = true;
+    // v1 predates `include_overlay`; v2 defaulted it to ON, which bakes the HUD
+    // into every clip. Both now migrate to OFF (the new default).
+    if settings.version <= 2 {
+        settings.include_overlay = false;
     }
     settings.version = settings_version();
     settings.sanitized()
@@ -248,7 +247,7 @@ impl Default for ClipSettings {
             clips_folder: String::new(),
             max_storage_gb: 10,
             capture_mode: ClipCaptureMode::GameWindow,
-            include_overlay: default_include_overlay(),
+            include_overlay: false,
             hotkey: "F8".to_string(),
             save_5_min_hotkey: String::new(),
             bookmark_hotkey: default_bookmark_hotkey(),
@@ -309,7 +308,7 @@ impl ClipSettings {
                 .and_then(|value| serde_json::from_value::<ClipSettings>(value).ok())
         });
         match loaded {
-            Some(settings) if settings.version == 1 => migrate_settings(settings),
+            Some(settings) if settings.version < settings_version() => migrate_settings(settings),
             Some(settings) if settings.version == settings_version() => settings.sanitized(),
             // Unknown/newer versions fall back to defaults rather than guessing.
             _ => Self::default(),
@@ -406,6 +405,9 @@ impl ClipBufferStatus {
 /// Owns the ffmpeg sidecar and the rolling segment list.
 pub struct ClipBufferService {
     inner: Mutex<buffer::BufferInner>,
+    /// Serializes full clip saves (post-roll + encoding) without blocking the
+    /// buffer lock.
+    save_lock: Mutex<()>,
     /// Last accepted hotkey press, used for the 1.5 s cooldown.
     last_hotkey: Mutex<Option<std::time::Instant>>,
     /// Registration error to surface in the UI.
@@ -417,6 +419,7 @@ impl Default for ClipBufferService {
     fn default() -> Self {
         Self {
             inner: Mutex::new(buffer::BufferInner::default()),
+            save_lock: Mutex::new(()),
             last_hotkey: Mutex::new(None),
             hotkey_error: Mutex::new(None),
             registered_hotkeys: Mutex::new(Vec::new()),
@@ -530,13 +533,18 @@ impl ClipBufferService {
         }
 
         if bookmark {
-            match self.inner.lock() {
+            let result = match self.inner.lock() {
                 Ok(mut inner) => {
                     inner.bookmarks.push(std::time::SystemTime::now());
+                    Ok(())
+                }
+                Err(error) => Err(format!("Could not bookmark this replay: {error}")),
+            };
+            match result {
+                Ok(()) => {
                     let _ = app.emit("clip-bookmarked", ());
                 }
-                Err(error) => {
-                    let message = format!("Could not bookmark this replay: {error}");
+                Err(message) => {
                     let _ = app.emit("clip-error", &message);
                 }
             }
@@ -578,6 +586,31 @@ impl ClipBufferService {
         true
     }
 
+    /// Applies side effects recorded under the buffer lock. Overlay calls and
+    /// events never run while the lock is held.
+    fn apply_effects(
+        &self,
+        app: &AppHandle,
+        effects: buffer::BufferEffects,
+        started_status: Option<ClipBufferStatus>,
+    ) {
+        if let Some(excluded) = effects.overlay_excluded {
+            if let Some(overlay) = app.try_state::<crate::overlay::OverlayService>() {
+                overlay.set_capture_excluded(app, excluded);
+            }
+        }
+        if effects.stopped {
+            let _ = app.emit("clip-buffer-stopped", ());
+        }
+        if effects.started {
+            let status = started_status
+                .or_else(|| self.inner.lock().ok().map(|inner| buffer::status(&inner)));
+            if let Some(status) = status {
+                let _ = app.emit("clip-buffer-started", status);
+            }
+        }
+    }
+
     /// Starts a buffer for a game session if clips are enabled. Idempotent.
     pub fn start_for_session(
         &self,
@@ -585,36 +618,42 @@ impl ClipBufferService {
         game_id: &str,
         game_name: &str,
         session_id: &str,
-        pid: Option<u32>,
     ) {
         let settings = ClipSettings::load(app);
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(_) => return,
+        let mut effects = buffer::BufferEffects::default();
+        let started_status = match self.inner.lock() {
+            Ok(mut inner) => {
+                buffer::start_for_session(
+                    app, &mut inner, &settings, game_id, game_name, session_id, &mut effects,
+                );
+                effects.started.then(|| buffer::status(&inner))
+            }
+            Err(_) => None,
         };
-        buffer::start_for_session(
-            app, &mut inner, &settings, game_id, game_name, session_id, pid,
-        );
+        if effects.overlay_excluded.is_some() || effects.stopped || effects.started {
+            self.apply_effects(app, effects, started_status);
+        }
     }
 
     /// Stops the buffer, if any. Kills the sidecar and removes temp segments.
     pub fn stop(&self, app: &AppHandle) {
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(_) => return,
-        };
-        buffer::stop(app, &mut inner);
+        let mut effects = buffer::BufferEffects::default();
+        if let Ok(mut inner) = self.inner.lock() {
+            buffer::stop(app, &mut inner, &mut effects);
+        }
+        self.apply_effects(app, effects, None);
     }
 
     /// Stops only when the buffer belongs to `game_id`.
     pub fn stop_for_game(&self, app: &AppHandle, game_id: &str) {
-        let matches = self
-            .inner
-            .lock()
-            .map(|inner| inner.game_id.as_deref() == Some(game_id))
-            .unwrap_or(false);
-        if matches {
-            self.stop(app);
+        let mut effects = buffer::BufferEffects::default();
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.game_id.as_deref() == Some(game_id) {
+                buffer::stop(app, &mut inner, &mut effects);
+            }
+        }
+        if effects.overlay_excluded.is_some() || effects.stopped {
+            self.apply_effects(app, effects, None);
         }
     }
 
@@ -624,8 +663,15 @@ impl ClipBufferService {
     /// stalls the session monitor that calls this every 2 seconds.
     pub fn tick(&self, app: &AppHandle) {
         let settings = ClipSettings::load(app);
-        if let Ok(mut inner) = self.inner.try_lock() {
-            buffer::tick(app, &mut inner, &settings);
+        let mut effects = buffer::BufferEffects::default();
+        let started_status = if let Ok(mut inner) = self.inner.try_lock() {
+            buffer::tick(app, &mut inner, &settings, &mut effects);
+            effects.started.then(|| buffer::status(&inner))
+        } else {
+            None
+        };
+        if effects.overlay_excluded.is_some() || effects.stopped || effects.started {
+            self.apply_effects(app, effects, started_status);
         }
     }
 
@@ -689,18 +735,65 @@ impl ClipBufferService {
     }
 
     /// Saves the last `pre_seconds` (+ `post_seconds` post-roll) to disk.
+    ///
+    /// Only short snapshots touch `inner`; the post-roll wait and all ffmpeg
+    /// work run without the buffer lock held.
     pub fn save(
         &self,
         app: &AppHandle,
         pre_seconds: u32,
         post_seconds: u32,
     ) -> Result<Clip, String> {
+        let _save_guard = self
+            .save_lock
+            .try_lock()
+            .map_err(|_| "A clip is already being saved.".to_string())?;
         let settings = ClipSettings::load(app);
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| "The clip buffer is unavailable.".to_string())?;
-        buffer::save(app, &mut inner, &settings, pre_seconds, post_seconds)
+        let requested_at = std::time::SystemTime::now();
+        let post = post_seconds.min(10);
+        if post > 0 {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(u64::from(post) + u64::from(buffer::SEGMENT_SECONDS));
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let Ok(mut inner) = self.inner.lock() else {
+                    break;
+                };
+                if inner.child.is_none() {
+                    break;
+                }
+                buffer::refresh_segments(&mut inner, &settings);
+            }
+        }
+
+        let mut effects = buffer::BufferEffects::default();
+        let preparation = match self.inner.lock() {
+            Ok(mut inner) => {
+                buffer::prepare_save(app, &mut inner, &settings, pre_seconds, requested_at, &mut effects)
+            }
+            Err(_) => Err("The clip buffer is unavailable.".to_string()),
+        };
+        match preparation {
+            Ok(buffer::SaveStart::Ready(plan)) => {
+                self.apply_effects(app, effects, None);
+                let (clip, clip_end) = buffer::finish_save(app, *plan)?;
+                if let Some(end) = clip_end {
+                    if let Ok(mut inner) = self.inner.lock() {
+                        inner.bookmarks.retain(|marker| *marker > end);
+                    }
+                }
+                let _ = app.emit(buffer::EVENT_SAVED, &clip);
+                Ok(clip)
+            }
+            Ok(buffer::SaveStart::Stopped(message)) => {
+                self.apply_effects(app, effects, None);
+                Err(message)
+            }
+            Err(error) => {
+                self.apply_effects(app, effects, None);
+                Err(error)
+            }
+        }
     }
 
     /// Re-applies settings; restarts the buffer if it was running.
@@ -711,12 +804,16 @@ impl ClipBufferService {
     ) -> Result<ClipBufferStatus, String> {
         settings.persist(app)?;
         let _ = self.register_hotkey(app, &settings);
+        let mut effects = buffer::BufferEffects::default();
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| "The clip buffer is unavailable.".to_string())?;
-        buffer::apply_settings(app, &mut inner, &settings);
+        buffer::apply_settings(app, &mut inner, &settings, &mut effects);
         let mut status = buffer::status(&inner);
+        let started_status = effects.started.then(|| status.clone());
+        drop(inner);
+        self.apply_effects(app, effects, started_status);
         status.hotkey_error = self.hotkey_error();
         status.max_storage_bytes = u64::from(settings.max_storage_gb) * 1024 * 1024 * 1024;
         status.save_length_minutes = settings.save_length_minutes;

@@ -29,13 +29,14 @@ export interface GameInput {
   autoRecord?: boolean | null;
 }
 
-export type RecordingMode = "monitor" | "game";
+export type RecordingMode = "monitor" | "game" | "window";
 
 export interface Recording {
   id: string;
   gameId: string | null;
   gameName: string | null;
   path: string;
+  thumbPath: string | null;
   mode: RecordingMode;
   auto: boolean;
   audio: boolean;
@@ -59,6 +60,14 @@ export interface RecordingStatus {
   error: string | null;
 }
 
+/** Encoder health sample pushed every ~2 s while recording. */
+export interface RecordingHealth {
+  speed: number;
+  drop: number;
+  frames: number;
+  warning: string | null;
+}
+
 export interface StartRecordingInput {
   mode: RecordingMode;
   gameId?: string | null;
@@ -68,6 +77,19 @@ export interface StartRecordingInput {
   name?: string | null;
   auto?: boolean;
   includeAudio?: boolean | null;
+  windowHwnd?: number | null;
+  includeOverlay?: boolean | null;
+}
+
+export interface CaptureWindowInfo {
+  hwnd: number;
+  title: string;
+  pid: number;
+  processName: string;
+  width: number;
+  height: number;
+  outputIndex: number;
+  isForeground: boolean;
 }
 
 export type ClipEncoder = "auto" | "nvenc" | "quick_sync" | "amf" | "cpu";
@@ -431,6 +453,7 @@ export const db = {
     invoke<RecordingStatus>("start_recording", { input }),
   stopRecording: () => invoke<RecordingStatus>("stop_recording"),
   getRecordingStatus: () => invoke<RecordingStatus>("get_recording_status"),
+  listCaptureWindows: () => invoke<CaptureWindowInfo[]>("list_capture_windows"),
   listRecordings: () => invoke<Recording[]>("list_recordings"),
   deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
   openRecording: (path: string) => invoke<void>("open_recording", { path }),
